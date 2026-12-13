@@ -802,6 +802,8 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: '/frugal',
+    // DSH >= 0.2.3 gates this route at the host admission layer.
+    auth: 'required',
     handler: async (req, res) => {
       const base = `http://${String(req.headers?.host || '127.0.0.1')}`
       let url

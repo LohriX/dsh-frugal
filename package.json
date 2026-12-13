@@ -1,6 +1,6 @@
 {
   "name": "dsh-frugal",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": false,
   "type": "module",
   "scripts": {
@@ -24,7 +24,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": ">=0.2.3"
   },
   "keywords": [
     "dsh",
