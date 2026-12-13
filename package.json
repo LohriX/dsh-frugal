@@ -3,6 +3,9 @@
   "version": "0.2.0",
   "private": false,
   "type": "module",
+  "scripts": {
+    "test": "node --test test/frugal.test.mjs"
+  },
   "description": "节俭纪律：给 DSH 注入成本规则，并把超长工具输出折叠落盘（新任务新会话、批量执行、大文件只给结论、子代理、回答精简）",
   "exports": {
     ".": "./index.js",

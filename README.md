@@ -132,7 +132,7 @@ dsh plugin --profile <profile> add github:LohriX/dsh-frugal
 ```sh
 node --check index.js
 node --check client.js
-node .tmp/frugal-test2.mjs   # 仓库内不含测试；发布前请在本地跑折叠/去重单测
+node --test test/frugal.test.mjs   # 行级折叠、去重、统计落盘、保存
 ```
 
 ## License

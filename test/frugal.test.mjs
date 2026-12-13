@@ -1,0 +1,149 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const home = await mkdtemp(join(tmpdir(), 'frugal-test-'))
+process.env.DSH_HOME = home
+
+const { apply } = await import('../index.js')
+
+const routes = new Map()
+const captured = { saved: null }
+const hosts = []
+
+function host(config) {
+  const listeners = new Map()
+  const cleanups = []
+  const ctx = {
+    fiber: { entry: { id: 'frugal' } },
+    effect(factory) {
+      const result = factory()
+      if (typeof result === 'function') cleanups.push(result)
+      return result
+    },
+    on(name, fn) { listeners.set(name, fn); return () => {} },
+    get(name) {
+      if (name === 'configEditor') return { edit: async (_entry, change) => { captured.saved = change({}, {}) } }
+      return undefined
+    },
+    systemPrompt: { section: () => () => {} },
+    commands: { register: () => () => {} },
+    webServer: { register(route) { routes.set(route.path, route); return () => {} } },
+  }
+  apply(ctx, config)
+  const entry = {
+    cleanups,
+    post: (exec, result) => listeners.get('tools/post-execute')(exec, result, async () => ({ kind: 'accept' })),
+  }
+  hosts.push(entry)
+  return entry
+}
+
+function fakeRes() {
+  const res = { code: 0, body: '' }
+  res.writeHead = (code) => { res.code = code }
+  res.end = (text) => { res.body = text }
+  return res
+}
+
+async function get(path) {
+  const req = new EventEmitter()
+  req.method = 'GET'
+  req.url = path
+  req.headers = { host: '127.0.0.1:1' }
+  const res = fakeRes()
+  await routes.get('/frugal').handler(req, res)
+  return { code: res.code, json: JSON.parse(res.body) }
+}
+
+async function post(payload) {
+  const req = new EventEmitter()
+  req.method = 'POST'
+  req.url = '/frugal/api'
+  req.headers = { host: '127.0.0.1:1' }
+  req.destroy = () => {}
+  const res = fakeRes()
+  const promise = routes.get('/frugal').handler(req, res)
+  req.emit('data', Buffer.from(JSON.stringify(payload)))
+  req.emit('end')
+  await promise
+  return { code: res.code, json: JSON.parse(res.body) }
+}
+
+const exec = (agentId, callId = 'c1') => ({ name: 'pwsh', callId, agent: { id: agentId, session: { id: agentId } } })
+const result = (text) => ({ isError: false, content: [{ type: 'text', text }] })
+
+test('API exposes ten rules and defaults', async () => {
+  host({})
+  const got = await get('/frugal/api')
+  assert.equal(got.code, 200)
+  assert.equal(got.json.rules.length, 10)
+  assert.equal(got.json.settings.dedupe.enabled, true)
+  assert.equal(got.json.settings.folding.headLines, 28)
+  assert.equal(got.json.stats.persisted, true)
+})
+
+test('folding keeps head, tail and error lines', async () => {
+  const h = host({ folding: { enabled: true, maxToolChars: 8000, headLines: 5, tailLines: 3, maxErrorLines: 2, exemptTools: [] } })
+  const lines = []
+  for (let i = 1; i <= 120; i++) lines.push(i === 50 ? 'ERROR: boom happened' : `line ${i} ` + 'x'.repeat(80))
+  const big = lines.join('\n')
+  const decision = await h.post(exec('s1'), result(big))
+  const text = decision.content[0].text
+  assert.ok(text.includes('line 1 '))
+  assert.ok(text.includes('line 5 '))
+  assert.ok(!text.includes('line 6 '))
+  assert.ok(text.includes('ERROR: boom happened'))
+  assert.ok(text.includes('line 120'))
+  assert.ok(text.includes('已折叠'))
+  assert.ok(text.length < big.length)
+})
+
+test('a single huge line falls back to character clipping', async () => {
+  const h = host({ folding: { enabled: true, maxToolChars: 8000, headLines: 5, tailLines: 3, maxErrorLines: 2 } })
+  const decision = await h.post(exec('s2'), result('y'.repeat(20000)))
+  assert.ok(decision.content[0].text.includes('已折叠'))
+})
+
+test('identical output inside the window is deduped', async () => {
+  const h = host({ dedupe: { enabled: true, windowSec: 90 }, folding: { enabled: false } })
+  const same = 'z'.repeat(600)
+  const first = await h.post(exec('a', 'd1'), result(same))
+  const second = await h.post(exec('a', 'd2'), result(same))
+  assert.equal(first.content, undefined)
+  assert.ok(second.content[0].text.includes('去重'))
+  const other = await h.post(exec('b', 'd3'), result(same))
+  assert.ok(!other.content || !other.content[0].text.includes('去重'))
+})
+
+test('a folded copy is never used as a dedupe reference', async () => {
+  const h = host({ dedupe: { enabled: true, windowSec: 90 }, folding: { enabled: true, maxToolChars: 300, headLines: 4, tailLines: 2, maxErrorLines: 2 } })
+  const huge = ('q'.repeat(100) + '\n').repeat(30)
+  const first = await h.post(exec('c', 'h1'), result(huge))
+  const second = await h.post(exec('c', 'h2'), result(huge))
+  assert.ok(first.content[0].text.includes('已折叠'))
+  assert.ok(!second.content[0].text.includes('去重'))
+})
+
+test('savings are persisted to disk', async () => {
+  for (const item of hosts) for (const cleanup of item.cleanups) cleanup()
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  const data = JSON.parse(await readFile(join(home, 'frugal-stats.json'), 'utf8'))
+  assert.equal(data.version, 1)
+  assert.ok(data.totals.folds >= 1)
+  assert.ok(data.totals.dedupes >= 1)
+})
+
+test('POST saves settings through the config editor', async () => {
+  host({})
+  const saved = await post({ settings: { dedupe: { enabled: false, windowSec: 0 } } })
+  assert.equal(saved.code, 200)
+  assert.equal(captured.saved.dedupe.enabled, false)
+})
+
+test.after(async () => {
+  await rm(home, { recursive: true, force: true })
+})
