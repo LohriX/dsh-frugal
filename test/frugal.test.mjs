@@ -17,6 +17,7 @@ const hosts = []
 function host(config) {
   const listeners = new Map()
   const cleanups = []
+  let sectionDef
   const ctx = {
     fiber: { entry: { id: 'frugal' } },
     effect(factory) {
@@ -29,13 +30,14 @@ function host(config) {
       if (name === 'configEditor') return { edit: async (_entry, change) => { captured.saved = change({}, {}) } }
       return undefined
     },
-    systemPrompt: { section: () => () => {} },
+    systemPrompt: { section(def) { sectionDef = def; return () => {} } },
     commands: { register: () => () => {} },
     webServer: { register(route) { routes.set(route.path, route); return () => {} } },
   }
   apply(ctx, config)
   const entry = {
     cleanups,
+    section: () => sectionDef,
     post: (exec, result) => listeners.get('tools/post-execute')(exec, result, async () => ({ kind: 'accept' })),
   }
   hosts.push(entry)
@@ -84,9 +86,36 @@ test('API exposes twelve rules and defaults', async () => {
   assert.equal(got.json.settings.rules.evidence, false)
   assert.equal(got.json.settings.rules.fresh, false)
   assert.equal(got.json.settings.rules.session, true)
-  assert.equal(got.json.settings.dedupe.enabled, true)
-  assert.equal(got.json.settings.folding.headLines, 28)
+  assert.equal(got.json.settings.dedupe.enabled, false)
+  assert.equal(got.json.settings.folding.headLines, 40)
+  assert.equal(got.json.settings.folding.maxToolChars, 12000)
   assert.equal(got.json.stats.persisted, true)
+})
+
+test('task mode prioritizes completion and accuracy in the prompt', async () => {
+  const h = host({ mode: 'task', answerBudgetChars: 100 })
+  const text = h.section().text({ session: { id: 'x' } })
+  assert.ok(text.includes('任务模式'))
+  assert.ok(text.includes('完成度'))
+  assert.ok(!text.includes('输出比输入贵'))
+  assert.ok(!text.includes('100 字'))
+})
+
+test('task mode lifts the fold floor and closes dedupe', async () => {
+  const h = host({ mode: 'task', folding: { enabled: true, maxToolChars: 8000, headLines: 10, tailLines: 5, maxErrorLines: 5, exemptTools: [] }, dedupe: { enabled: true, windowSec: 90 } })
+  const one = await h.post(exec('t1'), result('x'.repeat(15000)))
+  assert.equal(one.content, undefined)
+  const same = 'z'.repeat(600)
+  const a = await h.post(exec('t1', 'u1'), result(same))
+  const b = await h.post(exec('t1', 'u2'), result(same))
+  assert.equal(a.content, undefined)
+  assert.equal(b.content, undefined)
+})
+
+test('client save button never passes the click event as settings', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.ok(!/onClick:\s*save\b/.test(source))
+  assert.ok(source.includes('nativeEvent'))
 })
 
 test('folding keeps head, tail and error lines', async () => {

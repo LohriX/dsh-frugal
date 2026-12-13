@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path'
 export const name = 'frugal'
 export const inject = ['systemPrompt', 'commands', 'webServer']
 
-const MODES = ['off', 'lean', 'strict']
+const MODES = ['off', 'lean', 'task', 'strict']
 const LANGS = ['zh', 'en']
 
 const RULES = [
@@ -42,10 +42,10 @@ const RULES = [
     id: 'output',
     zh: '回答短而有用',
     en: 'Short, useful answers',
-    descZh: '输出比输入贵：先给结论，给字数或行数上限，不贴长代码和长 diff。',
-    descEn: 'Output costs more than input: lead with the conclusion, respect length limits, and avoid long code or diffs.',
-    zhLine: '输出比输入贵数倍：回答先给结论，控制在用户要求的字数内；不贴长代码、长 diff 和大段原文。',
-    enLine: 'Output costs several times more than input: lead with the conclusion, respect any requested length, and do not paste long code, long diffs, or raw file contents.',
+    descZh: '先给结论、控制长度；但关键代码、diff 和报错要完整给出，不为了简短省略证据。',
+    descEn: 'Lead with the conclusion and control length, but give key code, diffs, and errors completely rather than omitting evidence.',
+    zhLine: '回答先给结论、控制长度；但关键代码、diff 和报错要完整给出，不要为了简短省略证据。',
+    enLine: 'Lead with the conclusion and control length, but give key code, diffs, and errors completely instead of omitting evidence for brevity.',
   },
   {
     id: 'cache',
@@ -140,14 +140,14 @@ const DEFAULT_CONFIG = {
   rules: Object.fromEntries(RULE_IDS.map((id) => [id, !OFF_BY_DEFAULT.has(id)])),
   folding: {
     enabled: true,
-    maxToolChars: 8000,
-    headLines: 28,
-    tailLines: 12,
-    maxErrorLines: 24,
+    maxToolChars: 12000,
+    headLines: 40,
+    tailLines: 16,
+    maxErrorLines: 30,
     exemptTools: ['read', 'todo_write', 'update_goal', 'ask_user_question'],
   },
   dedupe: {
-    enabled: true,
+    enabled: false,
     windowSec: 90,
   },
 }
@@ -196,7 +196,7 @@ function resolveConfig(raw) {
 
   const dedupeInput = input.dedupe && typeof input.dedupe === 'object' ? input.dedupe : {}
   const dedupe = {
-    enabled: dedupeInput.enabled !== false,
+    enabled: typeof dedupeInput.enabled === 'boolean' ? dedupeInput.enabled : DEFAULT_CONFIG.dedupe.enabled,
     windowSec: clampInt(dedupeInput.windowSec, 0, 3600, DEFAULT_CONFIG.dedupe.windowSec),
   }
 
@@ -226,6 +226,37 @@ const EN_STRICT_EXTRA = [
   '- Report as: conclusion -> evidence (path or line) -> next step, in at most about 5 lines.',
 ].join('\n')
 
+const TASK_EXTRA_ZH = [
+  '- 本轮以任务完成度和准确度优先，省 token 排在后面：需要完整证据、完整 diff、完整步骤时就给出来，不要为了简短省略。',
+  '- 不确定时先验证（读文件、跑命令、查文档）再下结论；宁可多一步验证，不要猜。',
+  '- 汇报包含：改了什么、证据在哪（路径:行号或命令输出）、验证结果。',
+].join('\n')
+
+const TASK_EXTRA_EN = [
+  '- This turn prioritizes completing the task correctly; saving tokens comes after. When full evidence, full diffs, or full steps are needed, provide them instead of omitting details for brevity.',
+  '- When unsure, verify first (read the file, run the command, check the docs) and conclude after; prefer one more verification step over guessing.',
+  '- Report what changed, where the evidence is (path:line or command output), and how it was verified.',
+].join('\n')
+
+// Task mode is a guarantee, not a suggestion: it lifts the fold floor, keeps
+// more lines, and turns dedupe off so accuracy never depends on looking back.
+const TASK_FLOOR = { maxToolChars: 20000, headLines: 80, tailLines: 30, maxErrorLines: 40 }
+
+function effectiveFolding(config, mode) {
+  const folding = { ...config.folding, exemptTools: config.folding.exemptTools }
+  if (mode === 'task' && folding.enabled) {
+    folding.maxToolChars = Math.max(folding.maxToolChars, TASK_FLOOR.maxToolChars)
+    folding.headLines = Math.max(folding.headLines, TASK_FLOOR.headLines)
+    folding.tailLines = Math.max(folding.tailLines, TASK_FLOOR.tailLines)
+    folding.maxErrorLines = Math.max(folding.maxErrorLines, TASK_FLOOR.maxErrorLines)
+  }
+  return folding
+}
+
+function effectiveDedupe(config, mode) {
+  return mode === 'task' ? { enabled: false, windowSec: config.dedupe.windowSec } : config.dedupe
+}
+
 function foldLine(language) {
   return language === 'zh'
     ? '- 工具输出被折叠时，先看摘要与落盘路径；确需细节再按行读取，不要整篇复述。'
@@ -242,14 +273,20 @@ function budgetLine(language, budget) {
 function sectionText(config) {
   if (config.mode === 'off') return ''
   const zh = config.language === 'zh'
-  const lines = RULES.filter((rule) => config.rules[rule.id]).map((rule) => `- ${zh ? rule.zhLine : rule.enLine}`)
-  const limit = budgetLine(config.language, config.answerBudgetChars)
+  const task = config.mode === 'task'
+  const lines = RULES
+    .filter((rule) => config.rules[rule.id] && !(task && rule.id === 'output'))
+    .map((rule) => `- ${zh ? rule.zhLine : rule.enLine}`)
+  const header = task
+    ? (zh ? '## 任务模式：完成度与准确度优先（dsh-frugal）' : '## Task mode: completion and accuracy first (dsh-frugal)')
+    : (zh ? '## 成本纪律（dsh-frugal）' : '## Cost discipline (dsh-frugal)')
   return [
-    zh ? '## 成本纪律（dsh-frugal）' : '## Cost discipline (dsh-frugal)',
+    header,
     ...lines,
+    task ? (zh ? TASK_EXTRA_ZH : TASK_EXTRA_EN) : '',
     config.folding.enabled ? foldLine(config.language) : '',
     config.mode === 'strict' ? (zh ? ZH_STRICT_EXTRA : EN_STRICT_EXTRA) : '',
-    limit,
+    task ? '' : budgetLine(config.language, config.answerBudgetChars),
   ].filter(Boolean).join('\n')
 }
 
@@ -354,9 +391,9 @@ function parseArgs(raw) {
 
 function modeLabel(mode, language) {
   if (language !== 'zh') {
-    return mode === 'off' ? 'off' : mode === 'strict' ? 'strict' : 'lean'
+    return mode === 'off' ? 'off' : mode === 'task' ? 'task' : mode === 'strict' ? 'strict' : 'lean'
   }
-  return mode === 'off' ? '关闭' : mode === 'strict' ? '严格' : '精简'
+  return mode === 'off' ? '关闭' : mode === 'task' ? '任务' : mode === 'strict' ? '严格' : '精简'
 }
 
 function sendJson(res, code, data) {
@@ -537,6 +574,9 @@ export function apply(ctx, rawConfig) {
       if (originalLen <= 0) return decision
 
       const sessionId = exec.agent?.session?.id ?? exec.agent?.id ?? 'global'
+      const sessionMode = modeOf(sessionId)
+      const folding = effectiveFolding(config, sessionMode)
+      const dedupe = effectiveDedupe(config, sessionMode)
       const now = Date.now()
       const fullText = content
         .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
@@ -544,7 +584,7 @@ export function apply(ctx, rawConfig) {
         .join('\n\n')
 
       let hash = ''
-      const bucket = config.dedupe.enabled && config.dedupe.windowSec > 0 ? bucketFor(sessionId) : null
+      const bucket = dedupe.enabled && dedupe.windowSec > 0 ? bucketFor(sessionId) : null
       if (bucket) {
         hash = hashText(fullText)
         const previous = bucket.get(hash)
@@ -552,7 +592,7 @@ export function apply(ctx, rawConfig) {
           previous
           && previous.folded === false
           && originalLen >= 400
-          && now - previous.at <= config.dedupe.windowSec * 1000
+          && now - previous.at <= dedupe.windowSec * 1000
         ) {
           const note = `[... dsh-frugal 去重：与「${previous.tool}」在 ${new Date(previous.at).toLocaleTimeString('zh-CN')} 的输出完全相同，已省略 ${originalLen} 字符 ...]`
           recordStat(sessionId, 'dedupe', originalLen - note.length)
@@ -569,7 +609,7 @@ export function apply(ctx, rawConfig) {
 
       let next = content
       let folded = false
-      if (config.folding.enabled && config.folding.maxToolChars > 0 && originalLen > config.folding.maxToolChars) {
+      if (folding.enabled && folding.maxToolChars > 0 && originalLen > folding.maxToolChars) {
         let spillPath = ''
         try {
           const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'thrift-spill')
@@ -587,7 +627,7 @@ export function apply(ctx, rawConfig) {
             : `\n\n[... dsh-frugal 已折叠 ${detail}、保留 ${errors} 条错误行；落盘失败，需要细节请缩短输出后重跑 ...]\n\n`
         }
 
-        next = foldContent(content, config.folding, markerFor)
+        next = foldContent(content, folding, markerFor)
         folded = measureText(next) < originalLen
       }
 
@@ -607,12 +647,14 @@ export function apply(ctx, rawConfig) {
 
   ctx.effect(() => ctx.commands.register({
     name: 'frugal',
-    description: '成本纪律：查看或切换节俭模式（off/lean/strict），设置本会话回答字数上限',
-    input: { hint: '[off|lean|strict|budget <字数>|reset]' },
+    description: '成本纪律：查看或切换档位（off/lean/task/strict），设置本会话回答字数上限',
+    input: { hint: '[off|lean|task|strict|budget <字数>|reset]' },
     handler: (invocation) => {
       const sessionId = invocation.agent?.id
       const mode = modeOf(sessionId)
       const budget = budgetOf(sessionId)
+      const folding = effectiveFolding(config, mode)
+      const dedupe = effectiveDedupe(config, mode)
       const stat = shared.sessions.get(sessionId ?? 'global') ?? { folds: 0, dedupes: 0, chars: 0 }
       const args = parseArgs(invocation.rawInput)
       const [verb, value] = args.split(/\s+/)
@@ -622,22 +664,24 @@ export function apply(ctx, rawConfig) {
       if (!args) {
         const lines = zh
           ? [
-              `节俭纪律：${modeLabel(mode, 'zh')}（off / lean / strict）`,
-              `已启用规则：${enabledRules}/${RULE_IDS.length} 条；折叠：${config.folding.enabled ? '开' : '关'}；去重：${config.dedupe.enabled ? `${config.dedupe.windowSec}s` : '关'}`,
+              `节俭纪律：${modeLabel(mode, 'zh')}（off / lean / task / strict）`,
+              `已启用规则：${enabledRules}/${RULE_IDS.length} 条；折叠：${folding.enabled ? `>${folding.maxToolChars} 字符` : '关'}；去重：${dedupe.enabled ? `${dedupe.windowSec}s` : '关'}`,
+              mode === 'task' ? '任务模式：折叠阈值 ≥20000、关去重、忽略字数预算，优先完成度与准确度。' : '',
               `回答预算：${budget > 0 ? `≤ ${budget} 字` : '不限制'}`,
               `本会话累计：折叠 ${stat.folds} 次、去重 ${stat.dedupes} 次、省 ${stat.chars} 字符`,
-              '用法：/frugal off|lean|strict | /frugal budget 300 | /frugal reset',
+              '用法：/frugal off|lean|task|strict | /frugal budget 300 | /frugal reset',
               '开关和阈值在「设置 → 节俭纪律」里调。',
             ]
           : [
-              `Frugal discipline: ${modeLabel(mode, 'en')} (off / lean / strict)`,
-              `Rules enabled: ${enabledRules}/${RULE_IDS.length}; folding: ${config.folding.enabled ? 'on' : 'off'}; dedupe: ${config.dedupe.enabled ? `${config.dedupe.windowSec}s` : 'off'}`,
+              `Frugal discipline: ${modeLabel(mode, 'en')} (off / lean / task / strict)`,
+              `Rules enabled: ${enabledRules}/${RULE_IDS.length}; folding: ${folding.enabled ? `>${folding.maxToolChars} chars` : 'off'}; dedupe: ${dedupe.enabled ? `${dedupe.windowSec}s` : 'off'}`,
+              mode === 'task' ? 'Task mode: fold threshold >= 20000, dedupe off, answer budget ignored; completion and accuracy first.' : '',
               `Answer budget: ${budget > 0 ? `<= ${budget} chars` : 'none'}`,
               `This session: ${stat.folds} fold(s), ${stat.dedupes} dedupe(s), about ${stat.chars} chars saved`,
-              'Usage: /frugal off|lean|strict | /frugal budget 300 | /frugal reset',
+              'Usage: /frugal off|lean|task|strict | /frugal budget 300 | /frugal reset',
               'Toggles and thresholds live in Settings -> Frugal discipline.',
             ]
-        return { kind: 'success', text: lines.join('\n') }
+        return { kind: 'success', text: lines.filter(Boolean).join('\n') }
       }
 
       if (verb === 'reset') {
@@ -663,7 +707,7 @@ export function apply(ctx, rawConfig) {
       }
 
       if (MODES.includes(verb)) {
-        if (sessionId) state.modes.set(verb === 'off' ? sessionId : sessionId, verb)
+        if (sessionId) state.modes.set(sessionId, verb)
         return {
           kind: 'success',
           text: zh
@@ -672,7 +716,7 @@ export function apply(ctx, rawConfig) {
         }
       }
 
-      return { kind: 'error', text: zh ? '未知参数，用法：/frugal [off|lean|strict|budget <字数>|reset]' : 'Unknown argument. Usage: /frugal [off|lean|strict|budget <n>|reset]' }
+      return { kind: 'error', text: zh ? '未知参数，用法：/frugal [off|lean|task|strict|budget <字数>|reset]' : 'Unknown argument. Usage: /frugal [off|lean|task|strict|budget <n>|reset]' }
     },
   }), 'frugal: /frugal command')
 

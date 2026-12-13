@@ -27,6 +27,7 @@ window.__ModuleLoader__.load({
 [data-fg-rdesc]{display:block;font-size:11.5px;opacity:.58;line-height:1.55;margin-top:2px}
 [data-fg-row]{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 [data-fg-num]{width:92px;font-size:12.5px;padding:4px 7px;border-radius:7px;border:1px solid rgba(128,128,128,.35);background:transparent;color:inherit}
+[data-fg-num]:disabled,[data-fg-text]:disabled{opacity:.45;cursor:not-allowed}
 [data-fg-text]{flex:1;min-width:240px;font-size:12.5px;padding:5px 8px;border-radius:7px;border:1px solid rgba(128,128,128,.35);background:transparent;color:inherit}
 [data-fg-cards]{display:flex;gap:10px;flex-wrap:wrap}
 [data-fg-card]{flex:1;min-width:200px;border:1px solid rgba(128,128,128,.22);border-radius:10px;padding:10px 12px}
@@ -40,7 +41,8 @@ window.__ModuleLoader__.load({
 
     const MODES = [
       { id: 'off', label: '关闭', hint: '不注入任何规则' },
-      { id: 'lean', label: '精简', hint: '默认：规则 + 折叠' },
+      { id: 'lean', label: '精简', hint: '默认：规则 + 折叠（阈值 12000）' },
+      { id: 'task', label: '任务', hint: '完成度与准确度优先：放宽折叠、关去重、忽略字数预算' },
       { id: 'strict', label: '严格', hint: '每轮只做必要动作，汇报≤5行' },
     ]
 
@@ -65,9 +67,9 @@ window.__ModuleLoader__.load({
         children)
     }
 
-    function Rule({ checked, onChange, title, desc }) {
+    function Rule({ checked, onChange, title, desc, disabled }) {
       return h('label', { 'data-fg-rule': '' },
-        h('input', { type: 'checkbox', checked, onChange }),
+        h('input', { type: 'checkbox', checked, onChange, disabled }),
         h('span', null,
           h('span', { 'data-fg-rtitle': '' }, title),
           h('span', { 'data-fg-rdesc': '' }, desc)))
@@ -242,9 +244,12 @@ window.__ModuleLoader__.load({
       const savedChars = (data.stats && data.stats.chars) || 0
       const modeHint = draft.mode === 'off'
         ? '关闭后系统提示不再追加规则'
-        : draft.mode === 'strict'
-          ? '严格档会额外要求每轮只做必要动作'
-          : '精简档默认：规则 + 折叠'
+        : draft.mode === 'task'
+          ? '任务模式：折叠阈值强制 ≥20000、关去重、忽略字数预算；「回答短而有用」不注入，优先完成度与准确度'
+          : draft.mode === 'strict'
+            ? '严格档会额外要求每轮只做必要动作，代码任务别用'
+            : '精简档：规则 + 折叠（默认阈值 12000，去重默认关）'
+      const taskLocked = draft.mode === 'task'
 
       const usageCard = totals
         ? h('div', { 'data-fg-cards': '' },
@@ -261,7 +266,8 @@ window.__ModuleLoader__.load({
       const ruleRows = data.rules.map((rule) => h(Rule, {
         key: rule.id,
         title: rule.zh,
-        desc: rule.descZh,
+        desc: taskLocked && rule.id === 'output' ? rule.descZh + '（任务模式下不注入）' : rule.descZh,
+        disabled: taskLocked && rule.id === 'output',
         checked: Boolean(draft.rules[rule.id]),
         onChange: (event) => {
           const next = event.target.checked
@@ -305,19 +311,19 @@ window.__ModuleLoader__.load({
             h('span', { 'data-fg-hint': '' }, '超过'),
             h(Num, {
               label: '折叠阈值（字符）', value: draft.folding.maxToolChars, min: 500, max: 1000000, step: 500,
-              disabled: !draft.folding.enabled,
+              disabled: !draft.folding.enabled || taskLocked,
               onChange: (value) => updateFold({ maxToolChars: value }),
             }),
             h('span', { 'data-fg-hint': '' }, '字符时折叠；保留开头'),
             h(Num, {
               label: '保留开头行数', value: draft.folding.headLines, min: 4, max: 200, step: 1,
-              disabled: !draft.folding.enabled,
+              disabled: !draft.folding.enabled || taskLocked,
               onChange: (value) => updateFold({ headLines: value }),
             }),
             h('span', { 'data-fg-hint': '' }, '行、结尾'),
             h(Num, {
               label: '保留结尾行数', value: draft.folding.tailLines, min: 0, max: 100, step: 1,
-              disabled: !draft.folding.enabled,
+              disabled: !draft.folding.enabled || taskLocked,
               onChange: (value) => updateFold({ tailLines: value }),
             }),
             h('span', { 'data-fg-hint': '' }, '行')),
@@ -325,7 +331,7 @@ window.__ModuleLoader__.load({
             h('span', { 'data-fg-hint': '' }, '从被折叠的中间最多保留'),
             h(Num, {
               label: '保留错误行上限', value: draft.folding.maxErrorLines, min: 0, max: 100, step: 1,
-              disabled: !draft.folding.enabled,
+              disabled: !draft.folding.enabled || taskLocked,
               onChange: (value) => updateFold({ maxErrorLines: value }),
             }),
             h('span', { 'data-fg-hint': '' }, '条错误行（匹配 error/failed/panic/timeout/warn 等）')),
@@ -339,13 +345,15 @@ window.__ModuleLoader__.load({
               placeholder: 'read, todo_write, ask_user_question',
               onChange: (event) => setExemptText(event.target.value),
             }),
-            h('span', { 'data-fg-hint': '' }, '逗号分隔；read 自带 offset/limit，默认不折'))),
+            h('span', { 'data-fg-hint': '' }, '逗号分隔；read 自带 offset/limit，默认不折')),
+          taskLocked ? h('div', { 'data-fg-hint': '' }, '任务模式：数值被锁定为上限值（阈值 ≥20000、头 80 行、尾 30 行、错误行 40），切回精简/严格可改。') : null),
 
         h(Box, { title: '重复输出去重' },
           h('div', { 'data-fg-row': '' },
             h(Rule, {
               title: '启用去重',
-              desc: '同一会话内、窗口内输出完全相同，且前一份未被折叠时，替换成引用',
+              desc: taskLocked ? '任务模式强制关闭去重' : '同一会话内、窗口内输出完全相同，且前一份未被折叠时，替换成引用',
+              disabled: taskLocked,
               checked: Boolean(draft.dedupe.enabled),
               onChange: (event) => updateDedupe({ enabled: event.target.checked }),
             })),
@@ -353,7 +361,7 @@ window.__ModuleLoader__.load({
             h('span', { 'data-fg-hint': '' }, '去重窗口'),
             h(Num, {
               label: '去重窗口（秒）', value: draft.dedupe.windowSec, min: 0, max: 3600, step: 10,
-              disabled: !draft.dedupe.enabled,
+              disabled: !draft.dedupe.enabled || taskLocked,
               onChange: (value) => updateDedupe({ windowSec: value }),
             }),
             h('span', { 'data-fg-hint': '' }, '秒；0 表示关闭。只在前一份仍完整时生效，避免丢信息'))),
@@ -362,9 +370,10 @@ window.__ModuleLoader__.load({
           h('div', { 'data-fg-row': '' },
             h(Num, {
               label: '回答字数上限', value: draft.answerBudgetChars, min: 0, max: 100000, step: 50,
+              disabled: taskLocked,
               onChange: (value) => update({ answerBudgetChars: value }),
             }),
-            h('span', { 'data-fg-hint': '' }, '0 表示不限制；也可以临时用 /frugal budget 300 只影响当前会话'))),
+            h('span', { 'data-fg-hint': '' }, taskLocked ? '任务模式忽略字数预算' : '0 表示不限制；也可以临时用 /frugal budget 300 只影响当前会话'))),
 
         h('div', { 'data-fg-row': '' },
           h('button', { 'data-fg-btn': '', 'data-primary': '', disabled: saving || !dirty || !data.canEdit, onClick: () => save() }, saving ? '保存中…' : '保存'),
