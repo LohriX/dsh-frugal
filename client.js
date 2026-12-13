@@ -161,7 +161,8 @@ window.__ModuleLoader__.load({
 
       const save = async (override) => {
         if (!draft || !data || !data.canEdit) return
-        const source = override || draft
+        // A click handler passes the React event here; only accept a plain settings object.
+        const source = override && typeof override === 'object' && !('nativeEvent' in override) ? override : draft
         setSaving(true)
         setMessage('')
         setError('')
@@ -366,7 +367,7 @@ window.__ModuleLoader__.load({
             h('span', { 'data-fg-hint': '' }, '0 表示不限制；也可以临时用 /frugal budget 300 只影响当前会话'))),
 
         h('div', { 'data-fg-row': '' },
-          h('button', { 'data-fg-btn': '', 'data-primary': '', disabled: saving || !dirty || !data.canEdit, onClick: save }, saving ? '保存中…' : '保存'),
+          h('button', { 'data-fg-btn': '', 'data-primary': '', disabled: saving || !dirty || !data.canEdit, onClick: () => save() }, saving ? '保存中…' : '保存'),
           h('button', { 'data-fg-btn': '', disabled: saving || !dirty, onClick: reset }, '撤销改动'),
           h('button', {
             'data-fg-btn': '',
