@@ -108,6 +108,14 @@ test('a single huge line falls back to character clipping', async () => {
   assert.ok(decision.content[0].text.includes('已折叠'))
 })
 
+test('folding keeps Chinese error lines', async () => {
+  const h = host({ folding: { enabled: true, maxToolChars: 8000, headLines: 3, tailLines: 2, maxErrorLines: 2, exemptTools: [] } })
+  const lines = []
+  for (let i = 1; i <= 120; i++) lines.push(i === 60 ? '构建失败：找不到模块 foo' : `line ${i} ` + 'x'.repeat(80))
+  const decision = await h.post(exec('s3'), result(lines.join('\n')))
+  assert.ok(decision.content[0].text.includes('构建失败：找不到模块 foo'))
+})
+
 test('identical output inside the window is deduped', async () => {
   const h = host({ dedupe: { enabled: true, windowSec: 90 }, folding: { enabled: false } })
   const same = 'z'.repeat(600)

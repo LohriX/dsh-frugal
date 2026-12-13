@@ -133,7 +133,7 @@ const DEFAULT_CONFIG = {
   },
 }
 
-const ERROR_RE = /\b(?:error|errors|err|failed|failure|fatal|panic|exception|denied|refused|timeout|timed out|warn|warning)\b/i
+const ERROR_RE = /\b(?:error|errors|err|failed|failure|fatal|panic|exception|denied|refused|timeout|timed out|warn|warning)\b|失败|错误|异常|超时|拒绝|中断|报错/i
 
 function toList(value, fallback) {
   if (Array.isArray(value)) {
