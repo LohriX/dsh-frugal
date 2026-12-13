@@ -159,8 +159,9 @@ window.__ModuleLoader__.load({
         folding: Object.assign({}, settings.folding, { exemptTools: splitTools(exemptText) }),
       })
 
-      const save = async () => {
+      const save = async (override) => {
         if (!draft || !data || !data.canEdit) return
+        const source = override || draft
         setSaving(true)
         setMessage('')
         setError('')
@@ -169,7 +170,7 @@ window.__ModuleLoader__.load({
           const payload = await getJson('/frugal/api', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ settings: withExempt(draft) }),
+            body: JSON.stringify({ settings: withExempt(source) }),
           })
           const saved = payload.settings
           setData((prev) => (prev ? Object.assign({}, prev, { settings: saved }) : prev))
@@ -188,6 +189,17 @@ window.__ModuleLoader__.load({
         } finally {
           setSaving(false)
         }
+      }
+
+      // One-click rollback when folding looks like it is hurting the task.
+      const conservative = () => {
+        if (!draft) return
+        const preset = clone(draft)
+        preset.folding.enabled = true
+        preset.folding.maxToolChars = Math.max(20000, preset.folding.maxToolChars || 0)
+        preset.dedupe.enabled = false
+        setDraft(preset)
+        void save(preset)
       }
 
       const reset = () => {
@@ -356,6 +368,12 @@ window.__ModuleLoader__.load({
         h('div', { 'data-fg-row': '' },
           h('button', { 'data-fg-btn': '', 'data-primary': '', disabled: saving || !dirty || !data.canEdit, onClick: save }, saving ? '保存中…' : '保存'),
           h('button', { 'data-fg-btn': '', disabled: saving || !dirty, onClick: reset }, '撤销改动'),
+          h('button', {
+            'data-fg-btn': '',
+            disabled: saving || !data.canEdit,
+            title: '关掉重复输出去重，折叠阈值提到 20000 字符，保留 read 豁免',
+            onClick: conservative,
+          }, '保守模式'),
           dirty ? h('span', { 'data-fg-tip': '' }, '有未保存改动') : null,
           message ? h('span', { 'data-fg-msg': '', role: 'status', 'aria-live': 'polite' }, message) : null,
           error ? h('span', { 'data-fg-err': '', role: 'alert' }, error) : null,

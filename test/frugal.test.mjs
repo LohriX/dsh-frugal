@@ -76,11 +76,14 @@ async function post(payload) {
 const exec = (agentId, callId = 'c1') => ({ name: 'pwsh', callId, agent: { id: agentId, session: { id: agentId } } })
 const result = (text) => ({ isError: false, content: [{ type: 'text', text }] })
 
-test('API exposes ten rules and defaults', async () => {
+test('API exposes twelve rules and defaults', async () => {
   host({})
   const got = await get('/frugal/api')
   assert.equal(got.code, 200)
-  assert.equal(got.json.rules.length, 10)
+  assert.equal(got.json.rules.length, 12)
+  assert.equal(got.json.settings.rules.evidence, false)
+  assert.equal(got.json.settings.rules.fresh, false)
+  assert.equal(got.json.settings.rules.session, true)
   assert.equal(got.json.settings.dedupe.enabled, true)
   assert.equal(got.json.settings.folding.headLines, 28)
   assert.equal(got.json.stats.persisted, true)

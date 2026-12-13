@@ -21,19 +21,19 @@
 
 `dsh-frugal` 做两件事：
 
-1. **行为层**：把十条降本规则写进系统提示，逐条可勾选。
+1. **行为层**：把十二条降本规则写进系统提示，逐条可勾选。
 2. **数据层**：超长工具输出按行折叠（保留头尾与错误行），重复输出在窗口内去重，原文落盘可随时取回。
 
 两条都不调用模型，折叠是确定性的，规则是静态文本（不破坏前缀缓存）。
 
 ## 功能
 
-- **十条可勾选规则**：新任务开新会话、批量执行、短回答、保住前缀缓存、工具面瘦身、按任务选模型、谷时跑批量、大文件只给结论、会话卫生、定期复盘。
+- **十二条可勾选规则**：新任务开新会话、批量执行、短回答、保住前缀缓存、工具面瘦身、按任务选模型、谷时跑批量、大文件只给结论、会话卫生、定期复盘、关键结论给证据、长任务优先新会话（后两条默认关）。
 - **行级折叠**：超过阈值时保留开头 N 行、结尾 M 行，并从中间捞出错误行（`error/failed/panic/timeout/warn` 等）；单行超长（压缩 JSON、base64）时退回字符截断。
 - **原文落盘**：每次折叠把全文写到 `$DSH_HOME/thrift-spill/`，折叠标记里给出绝对路径，模型用 `read` 的 `offset`/`limit` 按行取回。
 - **重复去重**：同一会话内、窗口内输出完全相同，且前一份仍完整时，替换为一条引用（默认 90 秒，可关）。
 - **收益落盘**：折叠/去重次数与省下的字符累计写入 `$DSH_HOME/frugal-stats.json`，重启不清零。
-- **设置页**：`设置 → 节俭纪律（省 Token）`，逐条开关规则、调折叠参数与去重窗口、设回答字数上限。
+- **设置页**：`设置 → 节俭纪律（省 Token）`，逐条开关规则、调折叠参数与去重窗口、设回答字数上限；「保守模式」按钮一键关去重并把阈值提到 20000。
 - **与「用量明细」联动**：设置页读取 `dsh-token-ledger` 的今日花费、缓存命中、最贵一步，与折叠收益并排展示；未安装时优雅降级。
 - **`/frugal` 命令**：查看状态、切换档位、设置本会话回答预算。
 
@@ -80,6 +80,8 @@ dsh plugin --profile <profile> add github:LohriX/dsh-frugal
 | `bigfile` | 大文件只给结论 | 脚本统计与抽取，能文本提取就别截图 |
 | `hygiene` | 会话卫生 | 交付完 /clear，长会话 /compact，旧会话归档 |
 | `review` | 定期复盘 | 用「用量明细」看最贵的几步 |
+| `evidence` | 关键结论给证据 | 涉及代码/文件/日志的结论附 路径:行号 或命令输出（默认关） |
+| `fresh` | 长任务优先新会话 | 交付完或上下文变长时建议 /clear，不要靠折叠硬撑（默认关） |
 
 ## 配置（`cordis.patch.yml` 的 `frugal` 行）
 
@@ -88,7 +90,7 @@ dsh plugin --profile <profile> add github:LohriX/dsh-frugal
 | `mode` | `lean` | `off` / `lean` / `strict` |
 | `language` | `zh` | 注入规则的文案语言 |
 | `answerBudgetChars` | `0` | 回答字数上限，`0` 不限制 |
-| `rules` | 全部 `true` | 每条规则一个布尔值，见上表 id |
+| `rules` | 除 `evidence`/`fresh` 外都是 `true` | 每条规则一个布尔值，见上表 id |
 | `folding.enabled` | `true` | 是否折叠超长工具输出 |
 | `folding.maxToolChars` | `8000` | 超过多少字符折叠；`0` 时回落到默认值 |
 | `folding.headLines` | `28` | 保留开头行数 |
@@ -145,6 +147,6 @@ node --test test/frugal.test.mjs   # 行级折叠、去重、统计落盘、保�
 
 ## English
 
-`dsh-frugal` is a cost-discipline plugin for DeepSeek Harness. It injects ten toggleable cost rules into the system prompt, folds oversized tool output line-wise (keeping the head, the tail, and error lines), dedupes identical tool output inside a configurable window, spills the full text to disk, and keeps fold/dedupe savings in `$DSH_HOME/frugal-stats.json` across restarts. A settings page links to the usage page for today's spend and cache hit rate.
+`dsh-frugal` is a cost-discipline plugin for DeepSeek Harness. It injects twelve toggleable cost rules into the system prompt, folds oversized tool output line-wise (keeping the head, the tail, and error lines), dedupes identical tool output inside a configurable window, spills the full text to disk, and keeps fold/dedupe savings in `$DSH_HOME/frugal-stats.json` across restarts. A settings page links to the usage page for today's spend and cache hit rate.
 
 Install with `dsh plugin --profile <profile> add github:LohriX/dsh-frugal`, use `/frugal` to switch modes, and configure everything under **Settings → Frugal discipline**.

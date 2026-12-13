@@ -110,15 +110,34 @@ const RULES = [
     zhLine: '定期复盘：用「用量明细」看最贵的几步，针对性调整（提示、工具、模型）比泛泛省更有效。',
     enLine: 'Review the bill: use the usage page to find the most expensive steps, and fix those specifically (prompt, tools, model) instead of saving generically.',
   },
+  {
+    id: 'evidence',
+    zh: '关键结论给证据',
+    en: 'Evidence for key conclusions',
+    descZh: '涉及代码、文件、日志的结论附上 路径:行号 或命令输出，别只给结论句。',
+    descEn: 'Attach a path:line or the command output to conclusions about code, files, or logs; do not give the conclusion alone.',
+    zhLine: '关键结论给证据：涉及代码、文件、日志的结论附上 路径:行号 或命令输出，不要只给结论句。',
+    enLine: 'Attach evidence to key conclusions: for conclusions about code, files, or logs, cite path:line or the command output instead of giving the conclusion alone.',
+  },
+  {
+    id: 'fresh',
+    zh: '长任务优先新会话',
+    en: 'Prefer a fresh session for long work',
+    descZh: '完成一个交付或上下文明显变长时，建议 /clear 或新开；不要靠折叠硬撑。',
+    descEn: 'After a delivery, or when context has grown long, suggest /clear or a new session instead of leaning on folding.',
+    zhLine: '长任务优先新会话：完成一个交付、或上下文明显变长时，建议用户 /clear 或新开会话，不要靠折叠硬撑。',
+    enLine: 'Prefer a fresh session for long work: after a delivery, or when the context has grown long, suggest /clear or a new session instead of leaning on folding.',
+  },
 ]
 
 const RULE_IDS = RULES.map((rule) => rule.id)
+const OFF_BY_DEFAULT = new Set(['evidence', 'fresh'])
 
 const DEFAULT_CONFIG = {
   mode: 'lean',
   language: 'zh',
   answerBudgetChars: 0,
-  rules: Object.fromEntries(RULE_IDS.map((id) => [id, true])),
+  rules: Object.fromEntries(RULE_IDS.map((id) => [id, !OFF_BY_DEFAULT.has(id)])),
   folding: {
     enabled: true,
     maxToolChars: 8000,
