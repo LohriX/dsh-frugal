@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, readdir, readFile, stat as statFile, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { readJsonBody, sendJson } from './lib/kit.js'
 
 export const name = 'frugal'
 export const inject = ['systemPrompt', 'commands', 'webServer']
@@ -407,35 +408,7 @@ function modeLabel(mode, language) {
   return mode === 'off' ? '关闭' : mode === 'task' ? '任务' : mode === 'strict' ? '严格' : '精简'
 }
 
-function sendJson(res, code, data) {
-  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-  res.end(JSON.stringify(data))
-}
-
-function readJson(req, limit = 128 * 1024) {
-  return new Promise((resolve, reject) => {
-    let size = 0
-    const chunks = []
-    req.on('data', (chunk) => {
-      size += chunk.length
-      if (size > limit) {
-        reject(new Error('请求体过大'))
-        req.destroy()
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on('end', () => {
-      try {
-        const text = Buffer.concat(chunks).toString('utf8')
-        resolve(text.trim() ? JSON.parse(text) : {})
-      } catch (error) {
-        reject(error)
-      }
-    })
-    req.on('error', reject)
-  })
-}
+// 路由与请求体工具来自共享 kit（lib/kit.js 由 dsh-plugin-kit/sync.mjs 生成）。
 
 // Fold/dedupe accounting is process-wide: a plugin reload must not reset or
 // clobber it while several instances overlap.
@@ -820,6 +793,9 @@ export function apply(ctx, rawConfig) {
 
       if (req.method === 'GET') {
         const sessions = [...shared.sessions.entries()].map(([id, stat]) => ({ id, ...stat })).sort((a, b) => b.chars - a.chars).slice(0, 8)
+        // ?session=<id>：只看一个会话的折叠/去重收益，面板按会话取数用。
+        const wanted = url.searchParams.get('session')
+        const wantedStat = wanted ? (shared.sessions.get(wanted) ?? { folds: 0, dedupes: 0, chars: 0 }) : undefined
         sendJson(res, 200, {
           ok: true,
           settings: plainConfig(config),
@@ -831,6 +807,7 @@ export function apply(ctx, rawConfig) {
             chars: shared.totals.chars,
             sessions,
             persisted: true,
+            ...(wantedStat ? { session: { id: wanted, ...wantedStat } } : {}),
           },
           canEdit: Boolean(configEditor && entry),
         })
@@ -844,7 +821,7 @@ export function apply(ctx, rawConfig) {
         }
         let body
         try {
-          body = await readJson(req)
+          body = await readJsonBody(req, 128 * 1024)
         } catch (error) {
           sendJson(res, 400, { ok: false, message: String(error?.message || error) })
           return

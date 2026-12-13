@@ -1,6 +1,6 @@
 {
   "name": "dsh-frugal",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "private": false,
   "type": "module",
   "scripts": {
@@ -16,6 +16,7 @@
   "files": [
     "index.js",
     "client.js",
+    "lib",
     "cordis.patch.yml",
     "locale",
     "docs",
