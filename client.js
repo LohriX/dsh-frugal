@@ -46,6 +46,7 @@ window.__ModuleLoader__.load({
       { id: 'strict', label: '严格', hint: '每轮只做必要动作，汇报≤5行' },
     ]
 
+    const VERSION = '0.6.0'
     const clone = (value) => JSON.parse(JSON.stringify(value))
 
     async function getJson(url, init) {
@@ -258,9 +259,15 @@ window.__ModuleLoader__.load({
               h('div', { 'data-fg-card-main': '' }, '≈ ¥' + Number(totals.cost || 0).toFixed(2)),
               h('div', { 'data-fg-card-sub': '' }, rows.length + ' 轮 · 缓存命中 ' + (cacheHit === null ? '—' : Math.round(cacheHit * 100) + '%'))),
             h('div', { 'data-fg-card': '' },
+              h('div', { 'data-fg-card-title': '' }, '平均每步'),
+              h('div', { 'data-fg-card-main': '' }, totals.avgStepText || '—'),
+              h('div', { 'data-fg-card-sub': '' }, '今天共 ' + (totals.durationText || '—'))),
+            h('div', { 'data-fg-card': '' },
               h('div', { 'data-fg-card-title': '' }, '最贵的一步'),
               h('div', { 'data-fg-card-main': '' }, priciest ? '≈ ¥' + Number(priciest.cost || 0).toFixed(4) : '—'),
-              h('div', { 'data-fg-card-sub': '' }, priciest ? (priciest.title || priciest.session) + ' · 第 ' + priciest.turn + ' 轮' : '今天还没有调用记录')))
+              h('div', { 'data-fg-card-sub': '' }, priciest
+                ? (priciest.title || priciest.session) + ' · 第 ' + priciest.turn + ' 轮' + (priciest.durationText ? ' · ' + priciest.durationText : '')
+                : '今天还没有调用记录')))
         : h('div', { 'data-fg-hint': '' }, '没读到「用量明细」的数据：确认 dsh-token-ledger 已安装并启用，或点右上角刷新。')
 
       const ruleRows = data.rules.map((rule) => h(Rule, {
@@ -280,6 +287,7 @@ window.__ModuleLoader__.load({
       return h('div', { 'data-fg-page': '' },
         h('div', { 'data-fg-head': '' },
           h('span', { 'data-fg-title': '' }, '节俭纪律'),
+          h('span', { 'data-fg-sub': '' }, 'v' + VERSION),
           h('span', { 'data-fg-sub': '' }, '已启用 ' + enabledRules + '/' + data.rules.length + ' 条规则'),
           h('span', { 'data-fg-spacer': '' }),
           h('button', { 'data-fg-btn': '', disabled: busy || saving, onClick: retry }, busy ? '读取中…' : '刷新')),
