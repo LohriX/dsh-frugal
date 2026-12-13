@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Frugal discipline",
+    "description": "Adds ten toggleable cost rules to the system prompt, folds oversized tool output line-wise (head, tail, error lines) to disk, dedupes repeated output inside a window, and keeps savings across restarts; the settings page links to the usage page.",
+    "detail": "docs/DETAIL.md"
+  }
+}

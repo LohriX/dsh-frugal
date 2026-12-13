@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Frugal">
+  <rect width="256" height="256" rx="56" fill="#0f766e"/>
+  <path d="M64 84h128l-52 56h40L128 220 76 140h40z" fill="#ecfdf5"/>
+  <circle cx="190" cy="68" r="24" fill="#fbbf24"/>
+  <text x="190" y="78" font-family="Segoe UI, Arial, sans-serif" font-size="28" font-weight="700" text-anchor="middle" fill="#78350f">¥</text>
+</svg>

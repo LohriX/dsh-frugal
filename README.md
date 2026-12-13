@@ -1,0 +1,150 @@
+# dsh-frugal · 节俭纪律
+
+<p align="center">
+  <img src="icon.svg" width="96" height="96" alt="dsh-frugal icon">
+</p>
+
+<p align="center">
+  给 <a href="https://github.com/deepseek-ai">DeepSeek Harness</a> 的成本纪律插件：
+  <b>把“省 token”变成每轮生效的规则，把大输出挡在上下文之外。</b>
+</p>
+
+<p align="center">
+  <a href="README.md">简体中文</a> · <a href="#english">English</a>
+</p>
+
+---
+
+## 它解决什么
+
+同一个会话里继续做新任务，每一步都在为旧历史付费；把整段终端输出、整页截图、整份导出文件灌进对话，又会让后续每一步都更贵。
+
+`dsh-frugal` 做两件事：
+
+1. **行为层**：把十条降本规则写进系统提示，逐条可勾选。
+2. **数据层**：超长工具输出按行折叠（保留头尾与错误行），重复输出在窗口内去重，原文落盘可随时取回。
+
+两条都不调用模型，折叠是确定性的，规则是静态文本（不破坏前缀缓存）。
+
+## 功能
+
+- **十条可勾选规则**：新任务开新会话、批量执行、短回答、保住前缀缓存、工具面瘦身、按任务选模型、谷时跑批量、大文件只给结论、会话卫生、定期复盘。
+- **行级折叠**：超过阈值时保留开头 N 行、结尾 M 行，并从中间捞出错误行（`error/failed/panic/timeout/warn` 等）；单行超长（压缩 JSON、base64）时退回字符截断。
+- **原文落盘**：每次折叠把全文写到 `$DSH_HOME/thrift-spill/`，折叠标记里给出绝对路径，模型用 `read` 的 `offset`/`limit` 按行取回。
+- **重复去重**：同一会话内、窗口内输出完全相同，且前一份仍完整时，替换为一条引用（默认 90 秒，可关）。
+- **收益落盘**：折叠/去重次数与省下的字符累计写入 `$DSH_HOME/frugal-stats.json`，重启不清零。
+- **设置页**：`设置 → 节俭纪律（省 Token）`，逐条开关规则、调折叠参数与去重窗口、设回答字数上限。
+- **与「用量明细」联动**：设置页读取 `dsh-token-ledger` 的今日花费、缓存命中、最贵一步，与折叠收益并排展示；未安装时优雅降级。
+- **`/frugal` 命令**：查看状态、切换档位、设置本会话回答预算。
+
+## 安装
+
+Desktop：把本目录放进任意位置，在插件管理里添加这个目录，或执行：
+
+```sh
+dsh plugin --profile <profile> add /path/to/dsh-frugal
+```
+
+安装后需要刷新一次页面，设置页与新的 Client bundle 才会加载。
+
+也可以直接从 GitHub 安装：
+
+```sh
+dsh plugin --profile <profile> add github:LohriX/dsh-frugal
+```
+
+## 使用
+
+```
+/frugal                    查看当前档位、已启用规则、折叠/去重累计
+/frugal off                关闭本会话的规则注入（折叠仍按设置执行）
+/frugal lean               默认
+/frugal strict             更严格：每轮只做必要动作，汇报≤5行
+/frugal budget 300         本会话回答控制在 300 字以内
+/frugal reset              清除本会话的临时设置
+```
+
+规则开关、折叠参数、去重窗口都在**设置页**里改；保存经 `configEditor` 写回本插件行并重载。
+
+## 规则清单
+
+| id | 规则 | 说明 |
+|---|---|---|
+| `session` | 新任务开新会话 | 旧上下文只在相关时才有价值 |
+| `batch` | 能合并就合并 | 多步一次执行，跑完再汇报 |
+| `output` | 回答短而有用 | 先给结论，给字数/行数上限，不贴长代码 |
+| `cache` | 保住前缀缓存 | 别频繁换模型/预设/工具集，提示里别放时间戳 |
+| `schema` | 工具面瘦身 | 工具 schema 每轮计费，MCP 按需启停 |
+| `routing` | 按任务选模型 | 常规 flash、难才 pro、子代理用便宜模型 |
+| `offpeak` | 谷时跑批量 | 不急的批量任务排到空闲时段 |
+| `bigfile` | 大文件只给结论 | 脚本统计与抽取，能文本提取就别截图 |
+| `hygiene` | 会话卫生 | 交付完 /clear，长会话 /compact，旧会话归档 |
+| `review` | 定期复盘 | 用「用量明细」看最贵的几步 |
+
+## 配置（`cordis.patch.yml` 的 `frugal` 行）
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `mode` | `lean` | `off` / `lean` / `strict` |
+| `language` | `zh` | 注入规则的文案语言 |
+| `answerBudgetChars` | `0` | 回答字数上限，`0` 不限制 |
+| `rules` | 全部 `true` | 每条规则一个布尔值，见上表 id |
+| `folding.enabled` | `true` | 是否折叠超长工具输出 |
+| `folding.maxToolChars` | `8000` | 超过多少字符折叠；`0` 时回落到默认值 |
+| `folding.headLines` | `28` | 保留开头行数 |
+| `folding.tailLines` | `12` | 保留结尾行数 |
+| `folding.maxErrorLines` | `24` | 中间最多保留多少条错误行 |
+| `folding.exemptTools` | `read, todo_write, update_goal, ask_user_question` | 不折叠、不去重的工具 |
+| `dedupe.enabled` | `true` | 是否启用重复输出去重 |
+| `dedupe.windowSec` | `90` | 去重窗口（秒），`0` 关闭 |
+
+## 折叠与去重怎么判断
+
+- **折叠**：文本总长超过 `maxToolChars` 才触发；保留 `headLines` 行 + 中间最多 `maxErrorLines` 条错误行 + 末尾 `tailLines` 行；每行按预算裁剪，避免一条巨行吃掉全部额度。
+- **落盘**：折叠前的全文写入 `$DSH_HOME/thrift-spill/<时间戳>-<callId>.txt`，标记里带路径。
+- **去重**：只在同一会话、`windowSec` 秒内、前一份**未被折叠**时生效；前一份已被折叠（中间已丢）就跳过，避免丢信息。不同会话互不影响。
+- **豁免**：`read` 默认不折叠（它自带 offset/limit），需要强制折叠时从豁免列表里删掉。
+
+## HTTP 接口
+
+- `GET /frugal/api`：当前设置、规则元数据、累计折叠/去重统计。
+- `POST /frugal/api`：`{ "settings": { ... } }`，经 `configEditor` 校验并写回，触发插件重载。
+
+## 和同类插件的关系
+
+| 插件 | 关系 |
+|---|---|
+| `dsh-go-caveman` | 同样做行级折叠 + 错误行；本插件不新增 restore 工具，用落盘路径 + `read` 恢复 |
+| `dsh-plugin-save-token` | 做 TOON 表格化、抽样、跨轮去重，压缩更“聪明”；两者同时开折叠会叠加，建议只留一个 |
+| `dsh-go-token-diet` | 只读观测与折叠旧区间；本插件专注“新输出 + 规则”，可共存 |
+| `dsh-token-ledger` | 本插件的设置页读取它的花费数据做联动 |
+
+## 已知限制
+
+- 折叠粒度是文本块与行，不判断中间哪几行语义重要；`read` 默认豁免。
+- 去重是内存窗口，插件重载后窗口清空；统计落盘但窗口不落盘。
+- 折叠会同时改变模型可见内容与结果卡展示，但会话日志里的原始事件不被改写。
+- 规则是行为引导，不改变宿主工具权限，也不能强制模型执行。
+- 与其它做工具输出压缩的插件同时启用会叠加处理。
+
+## 开发
+
+```sh
+node --check index.js
+node --check client.js
+node .tmp/frugal-test2.mjs   # 仓库内不含测试；发布前请在本地跑折叠/去重单测
+```
+
+## License
+
+[MIT](LICENSE) © 2026 ToNight
+
+---
+
+<a id="english"></a>
+
+## English
+
+`dsh-frugal` is a cost-discipline plugin for DeepSeek Harness. It injects ten toggleable cost rules into the system prompt, folds oversized tool output line-wise (keeping the head, the tail, and error lines), dedupes identical tool output inside a configurable window, spills the full text to disk, and keeps fold/dedupe savings in `$DSH_HOME/frugal-stats.json` across restarts. A settings page links to the usage page for today's spend and cache hit rate.
+
+Install with `dsh plugin --profile <profile> add github:LohriX/dsh-frugal`, use `/frugal` to switch modes, and configure everything under **Settings → Frugal discipline**.

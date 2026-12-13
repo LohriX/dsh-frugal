@@ -1,0 +1,50 @@
+{
+  "name": "dsh-frugal",
+  "version": "0.2.0",
+  "private": false,
+  "type": "module",
+  "description": "节俭纪律：给 DSH 注入成本规则，并把超长工具输出折叠落盘（新任务新会话、批量执行、大文件只给结论、子代理、回答精简）",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "cost",
+    "token",
+    "frugal"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LohriX/dsh-frugal.git"
+  },
+  "homepage": "https://github.com/LohriX/dsh-frugal#readme",
+  "bugs": {
+    "url": "https://github.com/LohriX/dsh-frugal/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "license": "MIT"
+}
