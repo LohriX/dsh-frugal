@@ -346,6 +346,18 @@ window.__ModuleLoader__.load({
               onChange: (event) => setExemptText(event.target.value),
             }),
             h('span', { 'data-fg-hint': '' }, '逗号分隔；read 自带 offset/limit，默认不折')),
+          h('div', { 'data-fg-row': '' },
+            h('span', { 'data-fg-hint': '' }, '原文保留'),
+            h(Num, {
+              label: '原文保留天数', value: draft.spill.retentionDays, min: 0, max: 3650, step: 1,
+              onChange: (value) => update({ spill: Object.assign({}, draft.spill, { retentionDays: value }) }),
+            }),
+            h('span', { 'data-fg-hint': '' }, '天，最多保留'),
+            h(Num, {
+              label: '原文最多保留文件数', value: draft.spill.maxFiles, min: 0, max: 100000, step: 50,
+              onChange: (value) => update({ spill: Object.assign({}, draft.spill, { maxFiles: value }) }),
+            }),
+            h('span', { 'data-fg-hint': '' }, '个文件；0 表示不限，启动时和每小时清理一次')),
           taskLocked ? h('div', { 'data-fg-hint': '' }, '任务模式：数值被锁定为上限值（阈值 ≥20000、头 80 行、尾 30 行、错误行 40），切回精简/严格可改。') : null),
 
         h(Box, { title: '重复输出去重' },

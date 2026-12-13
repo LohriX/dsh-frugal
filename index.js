@@ -9,7 +9,7 @@
  * 4. 提供 /frugal 命令，以及 /frugal/api + 设置页做可视化开关。
  */
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, stat as statFile, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -150,6 +150,10 @@ const DEFAULT_CONFIG = {
     enabled: false,
     windowSec: 90,
   },
+  spill: {
+    retentionDays: 7,
+    maxFiles: 500,
+  },
 }
 
 const ERROR_RE = /\b(?:error|errors|err|failed|failure|fatal|panic|exception|denied|refused|timeout|timed out|warn|warning)\b|失败|错误|异常|超时|拒绝|中断|报错/i
@@ -200,7 +204,13 @@ function resolveConfig(raw) {
     windowSec: clampInt(dedupeInput.windowSec, 0, 3600, DEFAULT_CONFIG.dedupe.windowSec),
   }
 
-  return { mode, language, answerBudgetChars: budget, rules, folding, dedupe }
+  const spillInput = input.spill && typeof input.spill === 'object' ? input.spill : {}
+  const spill = {
+    retentionDays: clampInt(spillInput.retentionDays, 0, 3650, DEFAULT_CONFIG.spill.retentionDays),
+    maxFiles: clampInt(spillInput.maxFiles, 0, 100000, DEFAULT_CONFIG.spill.maxFiles),
+  }
+
+  return { mode, language, answerBudgetChars: budget, rules, folding, dedupe, spill }
 }
 
 function plainConfig(config) {
@@ -211,6 +221,7 @@ function plainConfig(config) {
     rules: { ...config.rules },
     folding: { ...config.folding, exemptTools: [...config.folding.exemptTools] },
     dedupe: { ...config.dedupe },
+    spill: { ...config.spill },
   }
 }
 
@@ -512,6 +523,65 @@ function recordStat(sessionId, kind, chars) {
   scheduleStats()
 }
 
+function spillDir() {
+  return join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'thrift-spill')
+}
+
+let lastSpillPrune = 0
+
+/**
+ * Delete folded-text files older than `retentionDays` and keep at most
+ * `maxFiles` newest. `0` disables either rule. Best-effort: any filesystem
+ * error is ignored so cleanup can never break a tool result.
+ */
+export async function pruneSpills(dir, options = {}, now = Date.now()) {
+  const retentionDays = Number.isFinite(options.retentionDays) ? options.retentionDays : 7
+  const maxFiles = Number.isFinite(options.maxFiles) ? options.maxFiles : 500
+  let names
+  try {
+    names = await readdir(dir)
+  } catch {
+    return { removed: 0, total: 0 }
+  }
+  const files = []
+  for (const name of names) {
+    const full = join(dir, name)
+    try {
+      const info = await statFile(full)
+      if (info.isFile()) files.push({ full, mtime: info.mtimeMs })
+    } catch {
+      /* vanished or unreadable: skip */
+    }
+  }
+  files.sort((a, b) => b.mtime - a.mtime)
+  const cutoff = retentionDays > 0 ? now - retentionDays * 86400000 : 0
+  const keep = []
+  let removed = 0
+  for (const file of files) {
+    if (cutoff > 0 && file.mtime < cutoff) {
+      try {
+        await unlink(file.full)
+        removed += 1
+      } catch {
+        /* ignore */
+      }
+      continue
+    }
+    keep.push(file)
+  }
+  if (maxFiles > 0 && keep.length > maxFiles) {
+    for (const file of keep.slice(maxFiles)) {
+      try {
+        await unlink(file.full)
+        removed += 1
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return { removed, total: files.length }
+}
+
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
   const state = {
@@ -522,6 +592,11 @@ export function apply(ctx, rawConfig) {
 
   shared.file = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'frugal-stats.json')
   loadStats()
+
+  // Folded originals are a cache, not history: prune stale files on load and
+  // at most once an hour while the plugin keeps writing new ones.
+  lastSpillPrune = Date.now()
+  void pruneSpills(spillDir(), config.spill).catch(() => {})
 
   ctx.effect(() => () => {
     if (shared.timer) {
@@ -612,10 +687,14 @@ export function apply(ctx, rawConfig) {
       if (folding.enabled && folding.maxToolChars > 0 && originalLen > folding.maxToolChars) {
         let spillPath = ''
         try {
-          const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'thrift-spill')
+          const dir = spillDir()
           await mkdir(dir, { recursive: true })
           spillPath = join(dir, `${now}-${sanitizeId(exec.callId)}.txt`)
           await writeFile(spillPath, `# ${exec.name} @ ${new Date(now).toISOString()}\n\n${fullText}`, 'utf8')
+          if (Date.now() - lastSpillPrune > 3600000) {
+            lastSpillPrune = Date.now()
+            void pruneSpills(dir, config.spill).catch(() => {})
+          }
         } catch {
           spillPath = ''
         }

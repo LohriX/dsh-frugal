@@ -1,14 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const home = await mkdtemp(join(tmpdir(), 'frugal-test-'))
 process.env.DSH_HOME = home
 
-const { apply } = await import('../index.js')
+const { apply, pruneSpills } = await import('../index.js')
 
 const routes = new Map()
 const captured = { saved: null }
@@ -182,6 +182,35 @@ test('POST saves settings through the config editor', async () => {
   const saved = await post({ settings: { dedupe: { enabled: false, windowSec: 0 } } })
   assert.equal(saved.code, 200)
   assert.equal(captured.saved.dedupe.enabled, false)
+})
+
+test('spill retention removes old files and caps the count', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'frugal-spill-'))
+  const old = join(dir, 'old.txt')
+  await writeFile(old, 'old')
+  const past = new Date(Date.now() - 10 * 86400000)
+  await utimes(old, past, past)
+  for (const name of ['r1.txt', 'r2.txt', 'r3.txt']) await writeFile(join(dir, name), 'x')
+
+  const result = await pruneSpills(dir, { retentionDays: 7, maxFiles: 2 })
+  const left = await readdir(dir)
+  assert.equal(result.total, 4)
+  assert.equal(result.removed, 2)
+  assert.equal(left.length, 2)
+  assert.ok(!left.includes('old.txt'))
+  await rm(dir, { recursive: true, force: true })
+})
+
+test('spill retention with zero limits removes nothing', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'frugal-spill-'))
+  const old = join(dir, 'old.txt')
+  await writeFile(old, 'old')
+  const past = new Date(Date.now() - 400 * 86400000)
+  await utimes(old, past, past)
+  const result = await pruneSpills(dir, { retentionDays: 0, maxFiles: 0 })
+  assert.equal(result.removed, 0)
+  assert.equal((await readdir(dir)).length, 1)
+  await rm(dir, { recursive: true, force: true })
 })
 
 test.after(async () => {

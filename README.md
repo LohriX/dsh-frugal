@@ -101,11 +101,13 @@ dsh plugin --profile <profile> add github:LohriX/dsh-frugal
 | `folding.exemptTools` | `read, todo_write, update_goal, ask_user_question` | 不折叠、不去重的工具 |
 | `dedupe.enabled` | `false` | 是否启用重复输出去重（默认关，模型可能不回头看引用） |
 | `dedupe.windowSec` | `90` | 去重窗口（秒），`0` 关闭 |
+| `spill.retentionDays` | `7` | 落盘原文保留天数，`0` 不限 |
+| `spill.maxFiles` | `500` | 落盘原文最多保留多少个文件，`0` 不限 |
 
 ## 折叠与去重怎么判断
 
 - **折叠**：文本总长超过 `maxToolChars` 才触发；保留 `headLines` 行 + 中间最多 `maxErrorLines` 条错误行 + 末尾 `tailLines` 行；每行按预算裁剪，避免一条巨行吃掉全部额度。
-- **落盘**：折叠前的全文写入 `$DSH_HOME/thrift-spill/<时间戳>-<callId>.txt`，标记里带路径。
+- **落盘**：折叠前的全文写入 `$DSH_HOME/thrift-spill/<时间戳>-<callId>.txt`，标记里带路径。启动时和运行中每小时按保留策略清理一次（默认 7 天 / 500 个文件），清理失败不影响折叠。
 - **去重**：只在同一会话、`windowSec` 秒内、前一份**未被折叠**时生效；前一份已被折叠（中间已丢）就跳过，避免丢信息。不同会话互不影响。
 - **任务模式**：`mode: task` 时折叠阈值取 `max(设置值, 20000)`、头尾行取 `max(设置值, 80/30)`、错误行 `>=40`、去重强制关闭、字数预算忽略；设置页里的数值保留，切回 `lean`/`strict` 继续用。
 - **豁免**：`read` 默认不折叠（它自带 offset/limit），需要强制折叠时从豁免列表里删掉。
