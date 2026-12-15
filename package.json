@@ -1,12 +1,12 @@
 {
   "name": "dsh-frugal",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "private": false,
   "type": "module",
   "scripts": {
-    "test": "node --test test/frugal.test.mjs"
+    "test": "node --test test/frugal.test.mjs test/adaptive.test.mjs test/project.test.mjs test/structured.test.mjs test/features.test.mjs"
   },
-  "description": "节俭纪律：给 DSH 注入可勾选的成本规则，超长工具输出行级折叠落盘；off/lean/task/strict 四档，任务模式以完成度与准确度优先",
+  "description": "节俭纪律：可勾选的成本规则、结构化与安全折叠、adaptive 自适应档位、Project Context Cache、轻量压缩效果统计与「用量明细」联动",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

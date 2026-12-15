@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Frugal discipline",
-    "description": "Adds twelve toggleable cost rules to the system prompt and folds oversized tool output line-wise to disk; four modes (off/lean/task/strict), where task mode prioritizes completion and accuracy. The settings page links to the usage page.",
+    "description": "Adds thirteen toggleable cost rules, structured folding for JSON/CSV/Git diffs/test reports/HTML/source and safe folding for failed tool output; five modes (off/lean/task/strict/adaptive); a persistent Project Context Cache with hash-based invalidation; lightweight folding/dedupe/restore statistics; and a settings-page link to the usage-details plugin instead of a second billing system.",
     "detail": "docs/DETAIL.md"
   }
 }

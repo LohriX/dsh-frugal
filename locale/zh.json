@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "节俭纪律",
-    "description": "把十二条成本规则写进系统提示，超长工具输出按行折叠（保留头尾与错误行）并落盘，收益累计到磁盘；off/lean/task/strict 四档，任务模式以完成度与准确度优先；设置页可逐条开关，并与「用量明细」联动。",
+    "description": "把十三条成本规则写进系统提示；超长工具输出按 JSON/CSV/Git diff/测试报告/HTML/源码结构化折叠或行级折叠并落盘，失败输出安全折叠；off/lean/task/strict/adaptive 五档；Project Context Cache 缓存项目索引、依赖与已确认知识并随文件 hash 变化失效；仅统计折叠/去重/原文恢复等轻量效果，并在设置页联动引用「用量明细」插件。",
     "detail": "docs/DETAIL.md"
   }
 }

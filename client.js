@@ -34,8 +34,8 @@ window.__ModuleLoader__.load({
 [data-fg-card-title]{font-size:12px;opacity:.62}
 [data-fg-card-main]{font-size:20px;font-weight:650;margin-top:3px;font-variant-numeric:tabular-nums}
 [data-fg-card-sub]{font-size:11.5px;opacity:.55;margin-top:4px;line-height:1.55}
-[data-fg-msg]{font-size:12px;color:#2f9e6b}
-[data-fg-err]{font-size:12px;color:#c05555}
+[data-fg-msg]{font-size:12px;color:var(--dsw-alias-state-success-primary,#2f9e6b)}
+[data-fg-err]{font-size:12px;color:var(--dsw-alias-state-error-primary,#c05555)}
 [data-fg-tip]{font-size:11.5px;opacity:.5}
 `
 
@@ -44,9 +44,10 @@ window.__ModuleLoader__.load({
       { id: 'lean', label: '精简', hint: '默认：规则 + 折叠（阈值 12000）' },
       { id: 'task', label: '任务', hint: '完成度与准确度优先：放宽折叠、关去重、忽略字数预算' },
       { id: 'strict', label: '严格', hint: '每轮只做必要动作，汇报≤5行' },
+      { id: 'adaptive', label: '自适应', hint: '按任务类型确定性调整折叠阈值：简单问答更省、Debug/测试/Git/复杂开发更保守，未知任务保守回退；不额外调用模型' },
     ]
 
-    const VERSION = '0.6.0'
+    const VERSION = '0.7.0'
     const clone = (value) => JSON.parse(JSON.stringify(value))
 
     async function getJson(url, init) {
@@ -60,6 +61,24 @@ window.__ModuleLoader__.load({
 
     function splitTools(text) {
       return String(text || '').split(',').map((item) => item.trim()).filter(Boolean)
+    }
+
+    function fmtMoney(value, digits = 2, symbol = '¥') {
+      const n = Number(value) || 0
+      if (n !== 0 && Math.abs(n) < 0.01) return symbol + n.toFixed(4)
+      return symbol + n.toFixed(digits)
+    }
+
+    function fmtTokens(value) {
+      const n = Math.max(0, Number(value) || 0)
+      if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B'
+      if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e8 ? 0 : 2) + 'M'
+      if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + 'K'
+      return String(Math.round(n))
+    }
+
+    function fmtCount(value) {
+      return Math.max(0, Math.round(Number(value) || 0)).toLocaleString('zh-CN')
     }
 
     function Box({ title, children }) {
@@ -78,7 +97,7 @@ window.__ModuleLoader__.load({
 
     // Number field that keeps its own text while focused: clearing it does not
     // snap to 0, and blur/Enter clamps to the allowed range.
-    function Num({ label, value, min, max, step, disabled, onChange }) {
+    function Num({ label, value, min, max, step, disabled, onChange, integer = true }) {
       const [text, setText] = useState(String(value))
       const [focused, setFocused] = useState(false)
       useEffect(() => {
@@ -86,7 +105,7 @@ window.__ModuleLoader__.load({
       }, [value, focused])
       const commit = () => {
         const parsed = Number(text)
-        const candidate = Number.isFinite(parsed) ? Math.round(parsed) : min
+        const candidate = Number.isFinite(parsed) ? (integer ? Math.round(parsed) : parsed) : min
         const next = Math.min(max, Math.max(min, candidate))
         setText(String(next))
         onChange(next)
@@ -106,6 +125,7 @@ window.__ModuleLoader__.load({
       const [data, setData] = useState(null)
       const [draft, setDraft] = useState(null)
       const [exemptText, setExemptText] = useState('')
+      const [ignoreText, setIgnoreText] = useState('')
       const [usage, setUsage] = useState(null)
       const [busy, setBusy] = useState(false)
       const [saving, setSaving] = useState(false)
@@ -117,11 +137,12 @@ window.__ModuleLoader__.load({
         if (timer.current) clearTimeout(timer.current)
       }, [])
 
+      // 「用量明细」是独立插件；这里只读取它已有的汇总做联动，不复制其采集/计费实现。
       const loadUsage = useCallback(async () => {
         try {
-          const json = await getJson('/token-ledger/api?days=1')
-          setUsage(json)
+          setUsage(await getJson('/token-ledger/api?days=1'))
         } catch {
+          // 未安装/未启用用量明细插件时仅隐藏其卡片，不影响 Frugal 设置与自身统计。
           setUsage(null)
         }
       }, [])
@@ -134,6 +155,7 @@ window.__ModuleLoader__.load({
           setData(payload)
           setDraft(clone(payload.settings))
           setExemptText((payload.settings.folding.exemptTools || []).join(', '))
+          setIgnoreText(((payload.settings.project && payload.settings.project.ignoreDirs) || []).join(', '))
         } catch (err) {
           if (retry > 0) {
             await new Promise((resolve) => setTimeout(resolve, 800))
@@ -161,11 +183,18 @@ window.__ModuleLoader__.load({
       const withExempt = (settings) => Object.assign({}, settings, {
         folding: Object.assign({}, settings.folding, { exemptTools: splitTools(exemptText) }),
       })
+      const serialize = (settings) => {
+        const next = withExempt(settings)
+        return Object.assign({}, next, {
+          project: Object.assign({}, next.project || {}, { ignoreDirs: splitTools(ignoreText) }),
+        })
+      }
 
       const save = async (override) => {
-        if (!draft || !data || !data.canEdit) return
+        if (!draft || !data || !data.canEdit) return false
         // A click handler passes the React event here; only accept a plain settings object.
         const source = override && typeof override === 'object' && !('nativeEvent' in override) ? override : draft
+        const payloadSettings = serialize(source)
         setSaving(true)
         setMessage('')
         setError('')
@@ -174,12 +203,13 @@ window.__ModuleLoader__.load({
           const payload = await getJson('/frugal/api', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ settings: withExempt(source) }),
+            body: JSON.stringify({ settings: payloadSettings }),
           })
           const saved = payload.settings
           setData((prev) => (prev ? Object.assign({}, prev, { settings: saved }) : prev))
           setDraft(clone(saved))
           setExemptText((saved.folding.exemptTools || []).join(', '))
+          setIgnoreText(((saved.project && saved.project.ignoreDirs) || []).join(', '))
           setMessage('已保存，插件已重载')
           // Refresh only the counters; do not clobber edits made in the meantime.
           timer.current = setTimeout(async () => {
@@ -187,9 +217,12 @@ window.__ModuleLoader__.load({
               const fresh = await getJson('/frugal/api')
               setData((prev) => (prev ? Object.assign({}, prev, { stats: fresh.stats, canEdit: fresh.canEdit }) : prev))
             } catch { /* the page still holds the saved values */ }
+            await loadUsage()
           }, 1800)
+          return true
         } catch (err) {
           setError('保存失败：' + String((err && err.message) || err))
+          return false
         } finally {
           setSaving(false)
         }
@@ -210,6 +243,7 @@ window.__ModuleLoader__.load({
         if (!data) return
         setDraft(clone(data.settings))
         setExemptText((data.settings.folding.exemptTools || []).join(', '))
+        setIgnoreText(((data.settings.project && data.settings.project.ignoreDirs) || []).join(', '))
         setMessage('')
         setError('')
       }
@@ -232,31 +266,19 @@ window.__ModuleLoader__.load({
             h('button', { 'data-fg-btn': '', disabled: busy, onClick: retry }, '重试')))
       }
 
-      const dirty = JSON.stringify(withExempt(draft)) !== JSON.stringify(data.settings)
+      const dirty = JSON.stringify(serialize(draft)) !== JSON.stringify(serialize(data.settings))
       const enabledRules = data.rules.filter((rule) => draft.rules[rule.id]).length
       const totals = (usage && usage.totals) || null
-      const rows = (usage && usage.rows) || []
+      const rows = Array.isArray(usage && usage.rows) ? usage.rows : []
       const cacheHit = totals && (totals.uncached + totals.cacheRead) > 0
         ? totals.cacheRead / (totals.uncached + totals.cacheRead)
         : null
       const priciest = rows.slice().sort((a, b) => (b.cost || 0) - (a.cost || 0))[0]
-      const folds = (data.stats && data.stats.folds) || 0
-      const dedupes = (data.stats && data.stats.dedupes) || 0
-      const savedChars = (data.stats && data.stats.chars) || 0
-      const modeHint = draft.mode === 'off'
-        ? '关闭后系统提示不再追加规则'
-        : draft.mode === 'task'
-          ? '任务模式：折叠阈值强制 ≥20000、关去重、忽略字数预算；「回答短而有用」不注入，优先完成度与准确度'
-          : draft.mode === 'strict'
-            ? '严格档会额外要求每轮只做必要动作，代码任务别用'
-            : '精简档：规则 + 折叠（默认阈值 12000，去重默认关）'
-      const taskLocked = draft.mode === 'task'
-
       const usageCard = totals
         ? h('div', { 'data-fg-cards': '' },
             h('div', { 'data-fg-card': '' },
               h('div', { 'data-fg-card-title': '' }, '今天'),
-              h('div', { 'data-fg-card-main': '' }, '≈ ¥' + Number(totals.cost || 0).toFixed(2)),
+              h('div', { 'data-fg-card-main': '' }, '≈ ' + fmtMoney(totals.cost, 2)),
               h('div', { 'data-fg-card-sub': '' }, rows.length + ' 轮 · 缓存命中 ' + (cacheHit === null ? '—' : Math.round(cacheHit * 100) + '%'))),
             h('div', { 'data-fg-card': '' },
               h('div', { 'data-fg-card-title': '' }, '平均每步'),
@@ -264,11 +286,35 @@ window.__ModuleLoader__.load({
               h('div', { 'data-fg-card-sub': '' }, '今天共 ' + (totals.durationText || '—'))),
             h('div', { 'data-fg-card': '' },
               h('div', { 'data-fg-card-title': '' }, '最贵的一步'),
-              h('div', { 'data-fg-card-main': '' }, priciest ? '≈ ¥' + Number(priciest.cost || 0).toFixed(4) : '—'),
+              h('div', { 'data-fg-card-main': '' }, priciest ? '≈ ' + fmtMoney(priciest.cost, 4) : '—'),
               h('div', { 'data-fg-card-sub': '' }, priciest
                 ? (priciest.title || priciest.session) + ' · 第 ' + priciest.turn + ' 轮' + (priciest.durationText ? ' · ' + priciest.durationText : '')
                 : '今天还没有调用记录')))
-        : h('div', { 'data-fg-hint': '' }, '没读到「用量明细」的数据：确认 dsh-token-ledger 已安装并启用，或点右上角刷新。')
+        : h('div', { 'data-fg-hint': '' }, '没读到「用量明细」的数据：确认 dsh-token-ledger 已安装并启用，或点右上角重新加载。')
+
+      // Frugal 只展示自身作用过的工具输出字符/次数；不是第二套 Token usage 或 API 费用账单。
+      const stats = data.stats || {}
+      const folds = Number(stats.folds) || 0
+      const dedupes = Number(stats.dedupes) || 0
+      const structured = Number(stats.structured) || 0
+      const restores = Number(stats.restores) || 0
+      const originalChars = Number(stats.originalChars) || 0
+      const finalChars = Number(stats.finalChars) || 0
+      const savedChars = Number(stats.savedChars ?? stats.chars) || 0
+      const tokensSaved = Number(stats.tokensSaved) || 0
+      const charSummary = savedChars > 0 && finalChars === 0
+        ? '旧版统计仅记录少送入上下文 ' + fmtCount(savedChars) + ' 字符，原始/最终字符不可还原；'
+        : '工具文本字符：原始 ' + fmtCount(originalChars) + ' → 最终 ' + fmtCount(finalChars) + '；少送入上下文 ' + fmtCount(savedChars) + ' 字符；'
+      const modeHint = draft.mode === 'off'
+        ? '关闭后系统提示不再追加规则'
+        : draft.mode === 'task'
+          ? '任务模式：折叠阈值强制 ≥20000、关去重、忽略字数预算；「回答短而有用」不注入，优先完成度与准确度'
+          : draft.mode === 'strict'
+            ? '严格档会额外要求每轮只做必要动作，代码任务别用'
+            : draft.mode === 'adaptive'
+              ? '自适应：简单问答/数据分析更早折叠，网页修改适度，多文件重构/Debug/测试/Git/复杂项目/未知任务更保守；根据最新任务文本、工具名、参数、输出类型与失败状态确定性分类，不调用模型'
+              : '精简档：规则 + 折叠（默认阈值 12000，去重默认关）'
+      const taskLocked = draft.mode === 'task'
 
       const ruleRows = data.rules.map((rule) => h(Rule, {
         key: rule.id,
@@ -290,7 +336,7 @@ window.__ModuleLoader__.load({
           h('span', { 'data-fg-sub': '' }, 'v' + VERSION),
           h('span', { 'data-fg-sub': '' }, '已启用 ' + enabledRules + '/' + data.rules.length + ' 条规则'),
           h('span', { 'data-fg-spacer': '' }),
-          h('button', { 'data-fg-btn': '', disabled: busy || saving, onClick: retry }, busy ? '读取中…' : '刷新')),
+          h('button', { 'data-fg-btn': '', disabled: busy || saving, onClick: retry, title: '从插件重新读取设置并刷新用量；会丢弃未保存改动' }, busy ? '读取中…' : '重新加载')),
 
         h(Box, { title: '档位' },
           h('div', { 'data-fg-row': '', role: 'group', 'aria-label': '节俭档位' }, MODES.map((mode) => h('button', {
@@ -311,9 +357,17 @@ window.__ModuleLoader__.load({
           h('div', { 'data-fg-row': '' },
             h(Rule, {
               title: '启用折叠',
-              desc: '超过阈值时保头尾、中间落盘，模型需要时按行读回',
+              desc: '超过阈值时按类型选用结构化策略或行级保头尾，中间落盘，模型需要时按行读回',
               checked: Boolean(draft.folding.enabled),
               onChange: (event) => updateFold({ enabled: event.target.checked }),
+            })),
+          h('div', { 'data-fg-row': '' },
+            h(Rule, {
+              title: '启用结构化折叠',
+              desc: 'JSON 按字段结构、CSV 保留表头/统计/异常行、Git diff 保留文件/统计/关键差异、测试报告保留失败与堆栈、HTML 按 DOM、源码保留导入与签名；关闭后全部回退行级折叠',
+              checked: draft.folding.structured !== false,
+              disabled: !draft.folding.enabled,
+              onChange: (event) => updateFold({ structured: event.target.checked }),
             })),
           h('div', { 'data-fg-row': '' },
             h('span', { 'data-fg-hint': '' }, '超过'),
@@ -372,7 +426,7 @@ window.__ModuleLoader__.load({
           h('div', { 'data-fg-row': '' },
             h(Rule, {
               title: '启用去重',
-              desc: taskLocked ? '任务模式强制关闭去重' : '同一会话内、窗口内输出完全相同，且前一份未被折叠时，替换成引用',
+              desc: taskLocked ? '任务模式强制关闭去重' : draft.mode === 'adaptive' ? '自适应模式下 Debug、多文件重构、数据分析、复杂项目、Git 操作及未知保守任务会强制关闭去重；简单问答和网页修改沿用此开关' : '同一会话内、窗口内输出完全相同，且前一份未被折叠时，替换成引用',
               disabled: taskLocked,
               checked: Boolean(draft.dedupe.enabled),
               onChange: (event) => updateDedupe({ enabled: event.target.checked }),
@@ -385,6 +439,41 @@ window.__ModuleLoader__.load({
               onChange: (value) => updateDedupe({ windowSec: value }),
             }),
             h('span', { 'data-fg-hint': '' }, '秒；0 表示关闭。只在前一份仍完整时生效，避免丢信息'))),
+
+        h(Box, { title: '项目上下文缓存（Project Context Cache）' },
+          h('div', { 'data-fg-row': '' },
+            h(Rule, {
+              title: '启用项目上下文缓存',
+              desc: '缓存项目结构、文件 hash、组件/依赖关系与已确认知识；文件变化后自动废弃受影响摘要，过期代码不作为证据。通过 project_context 工具读写。',
+              checked: Boolean(draft.project && draft.project.enabled),
+              onChange: (event) => update({ project: Object.assign({}, draft.project, { enabled: event.target.checked }) }),
+            })),
+          h('div', { 'data-fg-row': '' },
+            h('span', { 'data-fg-hint': '' }, '最多索引'),
+            h(Num, {
+              label: '最多索引文件数', value: (draft.project && draft.project.maxFiles) || 3000, min: 100, max: 20000, step: 100,
+              disabled: !draft.project || !draft.project.enabled,
+              onChange: (value) => update({ project: Object.assign({}, draft.project, { maxFiles: value }) }),
+            }),
+            h('span', { 'data-fg-hint': '' }, '个文件；单个文件解析上限'),
+            h(Num, {
+              label: '单文件字节上限', value: (draft.project && draft.project.maxFileBytes) || 524288, min: 1024, max: 10485760, step: 65536,
+              disabled: !draft.project || !draft.project.enabled,
+              onChange: (value) => update({ project: Object.assign({}, draft.project, { maxFileBytes: value }) }),
+            }),
+            h('span', { 'data-fg-hint': '' }, '字节')),
+          h('div', { 'data-fg-row': '' },
+            h('span', { 'data-fg-hint': '' }, '忽略目录'),
+            h('input', {
+              'data-fg-text': '', type: 'text',
+              'aria-label': '项目索引忽略的目录名，逗号分隔',
+              value: ignoreText,
+              disabled: !draft.project || !draft.project.enabled,
+              placeholder: 'node_modules, .git, dist, build, .dsh',
+              onChange: (event) => setIgnoreText(event.target.value),
+            }),
+            h('span', { 'data-fg-hint': '' }, '目录名逗号分隔，不进入子目录')),
+          h('div', { 'data-fg-hint': '' }, '首次在某个项目使用 project_context 的 get 时建立索引；之后每次读取都按内容 hash 校验并自动失效受影响摘要。跨会话按项目根目录持久化，不保存旧代码全文。')),
 
         h(Box, { title: '回答字数上限' },
           h('div', { 'data-fg-row': '' },
@@ -411,9 +500,10 @@ window.__ModuleLoader__.load({
           !data.canEdit ? h('span', { 'data-fg-err': '' }, '当前 profile 没有配置编辑服务，只能改 cordis.patch.yml') : null),
 
         h(Box, { title: '和「用量明细」联动' },
-          h('div', { 'data-fg-hint': '' }, '费用按会话日志估算；折叠与去重收益已落盘累计，重启不清零。两者口径不同，只用来判断「钱花在哪、省得够不够」。'),
+          h('div', { 'data-fg-hint': '' }, '费用与 Token usage 由 dsh-token-ledger「用量明细」插件统计，这里只引用它的今日汇总；Frugal 自身只记录压缩/去重/原文恢复等效果，不另存完整用量或计费。'),
           usageCard,
-          h('div', { 'data-fg-hint': '' }, '累计折叠 ' + folds + ' 次、去重 ' + dedupes + ' 次，约省 ' + Number(savedChars).toLocaleString('zh-CN') + ' 字符。'),
+          h('div', { 'data-fg-hint': '' }, '累计折叠 ' + fmtCount(folds) + ' 次（结构化 ' + fmtCount(structured) + ' 次）、去重 ' + fmtCount(dedupes) + ' 次、原文恢复 ' + fmtCount(restores) + ' 次。'),
+          h('div', { 'data-fg-hint': '' }, charSummary + '约省 ' + fmtTokens(tokensSaved) + ' Token（按约 3 字符/Token 估算，不是实际 API 账单节省）。'),
           h('div', { 'data-fg-hint': '' }, '更多花费明细在「设置 → 用量明细」。')))
     }
 

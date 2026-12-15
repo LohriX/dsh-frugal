@@ -8,11 +8,22 @@ import { join } from 'node:path'
 const home = await mkdtemp(join(tmpdir(), 'frugal-test-'))
 process.env.DSH_HOME = home
 
+// Simulate an existing v2 stats file written before cost statistics were removed:
+// `outputs`, `days`, `chars` and `tokensSaved` must be tolerated and dropped on the next write.
+await writeFile(join(home, 'frugal-stats.json'), JSON.stringify({
+  version: 2,
+  updatedAt: new Date().toISOString(),
+  totals: { outputs: 9, folds: 2, dedupes: 1, structured: 1, restores: 2, originalChars: 1000, finalChars: 300, savedChars: 700, chars: 700, tokensSaved: 233 },
+  sessions: [['legacy-v2', { outputs: 9, folds: 2, dedupes: 1, structured: 1, restores: 2, originalChars: 1000, finalChars: 300, savedChars: 700, chars: 700 }]],
+  days: { '2026-01-01': { outputs: 9, folds: 2, dedupes: 1, savedChars: 700 } },
+}))
+
 const { apply, pruneSpills } = await import('../index.js')
 
 const routes = new Map()
 const captured = { saved: null }
 const hosts = []
+const tools = new Map()
 
 function host(config) {
   const listeners = new Map()
@@ -33,11 +44,13 @@ function host(config) {
     systemPrompt: { section(def) { sectionDef = def; return () => {} } },
     commands: { register: () => () => {} },
     webServer: { register(route) { routes.set(route.path, route); return () => {} } },
+    tools: { register(definition) { tools.set(definition.name, definition); return () => {} } },
   }
   apply(ctx, config)
   const entry = {
     cleanups,
     section: () => sectionDef,
+    preStep: (payload) => listeners.get('agent/pre-step')(payload, async () => ({ kind: 'enter' })),
     post: (exec, result) => listeners.get('tools/post-execute')(exec, result, async () => ({ kind: 'accept' })),
   }
   hosts.push(entry)
@@ -78,18 +91,28 @@ async function post(payload) {
 const exec = (agentId, callId = 'c1') => ({ name: 'pwsh', callId, agent: { id: agentId, session: { id: agentId } } })
 const result = (text) => ({ isError: false, content: [{ type: 'text', text }] })
 
-test('API exposes twelve rules and defaults', async () => {
+test('API exposes thirteen rules and defaults', async () => {
   host({})
   const got = await get('/frugal/api')
   assert.equal(got.code, 200)
-  assert.equal(got.json.rules.length, 12)
+  assert.equal(got.json.rules.length, 13)
   assert.equal(got.json.settings.rules.evidence, false)
   assert.equal(got.json.settings.rules.fresh, false)
   assert.equal(got.json.settings.rules.session, true)
+  assert.equal(got.json.settings.rules.project, true)
   assert.equal(got.json.settings.dedupe.enabled, false)
   assert.equal(got.json.settings.folding.headLines, 40)
   assert.equal(got.json.settings.folding.maxToolChars, 12000)
+  assert.equal(got.json.settings.folding.structured, true)
+  assert.equal(got.json.settings.pricing, undefined)
+  assert.equal(got.json.settings.project.enabled, true)
+  assert.ok(tools.has('project_context'))
   assert.equal(got.json.stats.persisted, true)
+  assert.equal(got.json.stats.folds, 2)
+  assert.equal(got.json.stats.savedChars, 700)
+  assert.equal(got.json.stats.tokensSaved, 233)
+  assert.equal(got.json.stats.outputs, undefined)
+  assert.ok(got.json.stats.sessions.some((item) => item.id === 'legacy-v2'))
 })
 
 test('task mode prioritizes completion and accuracy in the prompt', async () => {
@@ -116,6 +139,15 @@ test('client save button never passes the click event as settings', async () => 
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
   assert.ok(!/onClick:\s*save\b/.test(source))
   assert.ok(source.includes('nativeEvent'))
+})
+
+test('client links to usage-details plugin and contains no built-in cost dashboard', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.ok(source.includes('/token-ledger/api?days=1'))
+  assert.ok(!source.includes('/frugal/api?dashboard=1'))
+  assert.ok(!source.includes('PriceEditor'))
+  assert.ok(!source.includes('pricing'))
+  assert.ok(source.includes('不是实际 API 账单节省'))
 })
 
 test('folding keeps head, tail and error lines', async () => {
@@ -172,9 +204,18 @@ test('savings are persisted to disk', async () => {
   for (const item of hosts) for (const cleanup of item.cleanups) cleanup()
   await new Promise((resolve) => setTimeout(resolve, 400))
   const data = JSON.parse(await readFile(join(home, 'frugal-stats.json'), 'utf8'))
-  assert.equal(data.version, 1)
+  assert.equal(data.version, 2)
   assert.ok(data.totals.folds >= 1)
   assert.ok(data.totals.dedupes >= 1)
+  assert.ok(data.totals.savedChars > 0)
+  assert.ok(data.totals.originalChars >= data.totals.savedChars)
+  assert.ok(data.totals.finalChars > 0)
+  assert.ok(data.totals.folds >= 3)
+  assert.equal(data.totals.outputs, undefined)
+  assert.equal(data.totals.chars, undefined)
+  assert.equal(data.totals.tokensSaved, undefined)
+  assert.equal(data.days, undefined)
+  assert.ok(data.sessions.some(([id]) => id === 'legacy-v2'))
 })
 
 test('POST saves settings through the config editor', async () => {
@@ -182,6 +223,26 @@ test('POST saves settings through the config editor', async () => {
   const saved = await post({ settings: { dedupe: { enabled: false, windowSec: 0 } } })
   assert.equal(saved.code, 200)
   assert.equal(captured.saved.dedupe.enabled, false)
+})
+
+test('POST persists project settings and ignores legacy pricing payloads', async () => {
+  host({})
+  const saved = await post({ settings: {
+    pricing: {
+      currency: 'CNY', symbol: '¥', charsPerToken: 2.5,
+      models: [
+        { id: 'deepseek-flash', label: 'DeepSeek Flash', provider: 'deepseek-account', model: 'deepseek-flash', input: 2, cacheRead: 0.04, cacheWrite: 0, output: 8, offpeakEnabled: true, offpeakInput: 1, offpeakCacheRead: 0.02, offpeakCacheWrite: 0, offpeakOutput: 4 },
+        { id: 'my-model', label: '我的模型', provider: 'openai', model: 'gpt-test', input: 1.25, cacheRead: 0.125, cacheWrite: 1.5, output: 5.5, offpeakEnabled: false, offpeakInput: 0, offpeakCacheRead: 0, offpeakCacheWrite: 0, offpeakOutput: 0 },
+      ],
+    },
+    project: { enabled: true, maxFiles: 800, maxFileBytes: 262144, maxDepth: 8, ignoreDirs: ['node_modules', 'custom-ignore'] },
+  } })
+  assert.equal(saved.code, 200)
+  assert.equal(saved.json.settings.pricing, undefined)
+  assert.equal(captured.saved.pricing, undefined)
+  assert.equal(captured.saved.project.maxFiles, 800)
+  assert.deepEqual(captured.saved.project.ignoreDirs, ['node_modules', 'custom-ignore'])
+  assert.equal(captured.saved.project.enabled, true)
 })
 
 test('spill retention removes old files and caps the count', async () => {
