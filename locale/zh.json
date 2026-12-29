@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "节俭纪律",
-    "description": "把十三条成本规则写进系统提示；超长工具输出按 JSON/CSV/Git diff/测试报告/HTML/源码结构化折叠或行级折叠并落盘，失败输出安全折叠；off/lean/task/strict/adaptive 五档；Project Context Cache 缓存项目索引、依赖与已确认知识并随文件 hash 变化失效；仅统计折叠/去重/原文恢复等轻量效果，并在设置页联动引用「用量明细」插件。",
+    "description": "把十三条成本规则写进系统提示；超长工具输出按 JSON/CSV/Git diff/测试报告/HTML/源码结构化折叠或行级折叠并落盘，失败输出安全折叠；L1 入站归档（工具结果进入上下文前，超长输出归档为短预览 + 落盘指针，read 大输出也归档；阈值按费率/上下文规模/回读历史动态估算，可关闭；实测预览确认、read/PTC 分类与预览绑定）；off/lean/task/strict/adaptive 五档；回读落盘原文后自动上调同会话同工具/类型的折叠阈值；/frugal pause|resume 暂停或恢复本会话折叠；循环保护硬上限；agent 空闲时与轮中（完整工具步之后）把较旧的完整工具轮整体替换为摘要卡（L2 整轮替换，保留最近 N 轮、错误与非文本结果不动，可回退为单结果替换；支持分块、指针卡、keepRoundTokens、bigGate、轮末门槛与冷却）；L3 阶段折叠（空闲时按经济学门槛自动折叠，模型也可通过 frugal_fold 按需提交摘要；支持 group id、临时 notice、跨段摘要合并、summary:null 删除、待办保护、correction/override 与拒绝冷却；notice 不依赖宿主 llm 导出，缺失时用普通 user 消息兜底）；推理前缀保护（与 live-compact 对齐：只有加密/签名/redacted 推理或绑定 API 的签名 replayState 才跳过，普通 reasoning 文本与 openai-completions replayState 不阻止）；官方 compaction 接管（FrugalCompactionEngine 继承官方 BasicCompactionEngine，在官方压力/溢出压缩前先做一次自动折叠/L2 原地小切；摘要前 raw Shadow 备份、pre-slim、超窗重试与摘要路由；工具轮为主的输入用确定性抽取式摘要替代 LLM 摘要，纯对话仍交官方摘要器兜底）；Shadow 安全层（内容寻址不可变归档、SHA-256 哈希身份、读取校验、目录 ACL 与保留/轮转）；frugal_context 回读旧事件/官方摘要/备份/Shadow；官方压缩摘要落盘备份；输入框下方 Web 遥测 dock（显示实时上下文 token、缓存命中率与 L1/L2/L3 分层统计）；会话状态持久化与决策日志；Project Context Cache 缓存项目索引、依赖与已确认知识并随文件 hash 变化失效；仅统计折叠/去重/原文恢复/阈值上调/原地小切/阶段折叠等轻量效果，并在设置页联动引用「用量明细」插件。",
     "detail": "docs/DETAIL.md"
   }
 }

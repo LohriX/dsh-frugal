@@ -11,7 +11,7 @@
  * 6. 提供 /frugal 命令、/frugal/api、project_context 工具与设置页；完整 Token/API
  *    用量与费用统计由独立用量明细插件负责，本插件只提供轻量压缩效果统计与页面联动引用。
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, stat as statFile, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve as resolvePath, sep } from 'node:path'
@@ -19,7 +19,19 @@ import { readJsonBody, sendJson } from './lib/kit.js'
 import { ProjectContextCache, resolveProjectConfig } from './lib/project-cache.js'
 import { foldStructured, detectOutputType } from './lib/structured.js'
 import { foldErrorText } from './lib/error-fold.js'
-import { adaptiveDedupe, adaptiveFolding, classifyTaskType, taskTypeLabel } from './lib/adaptive.js'
+import { adaptiveDedupe, adaptiveFolding, classifyTaskType } from './lib/adaptive.js'
+import { resolveLocalCutConfig, runLocalCutMaintenance } from './lib/local-cut.js'
+import { resolveIngressConfig, buildIngressPreview, ingressDecision, classifyToolOperation, writePreviewBinding, readPreviewBinding, sha256Hex } from './lib/ingress.js'
+import { updateQOffload, shouldOffloadMeasuredIngress, createEconomicsState, resolvePolicyConfig, SessionEstimators, evaluateBraking, ActiveWorkTracker } from './lib/economics.js'
+import { shutdownWorker } from './lib/worker.js'
+import { resolveShadowConfig, pruneShadow } from './lib/shadow.js'
+import { clampInt, toList, dshHome, logDecision, statsBridge } from './lib/util.js'
+import { getSessionState, loadSessionState, saveSessionState, clearSessionState, preloadSessionStates } from './lib/session-state.js'
+import { createContextTool, writeOfficialSummaryBackup } from './lib/context-read.js'
+import { resolveStageFoldConfig, createStageFoldTool, runAutoStageFold, collectFoldableRanges, buildFoldNoticeText } from './lib/stage-fold.js'
+import { resolveReasoningGuardConfig, reasoningGuardActive, sessionHasProtectedReasoning } from './lib/reasoning-guard.js'
+import { detectStatelessResponsesRoute, detectEngineMode, appendOnlyReason } from './lib/route.js'
+import { resolveLoopGuardConfig, createLoopGuard } from './lib/loop-guard.js'
 
 export const name = 'frugal'
 export const inject = ['systemPrompt', 'commands', 'webServer', 'tools']
@@ -162,6 +174,9 @@ const DEFAULT_CONFIG = {
     headLines: 40,
     tailLines: 16,
     maxErrorLines: 30,
+    readbackAdaptive: true,
+    readbackWindowSec: 300,
+    readbackMaxBoost: 2,
     exemptTools: ['read', 'todo_write', 'update_goal', 'ask_user_question'],
   },
   dedupe: {
@@ -173,28 +188,18 @@ const DEFAULT_CONFIG = {
     maxFiles: 500,
   },
   project: resolveProjectConfig({}),
+  shadow: resolveShadowConfig({}),
+  ingress: resolveIngressConfig({}),
+  localCut: resolveLocalCutConfig({}),
+  loopGuard: resolveLoopGuardConfig({}),
+  stageFold: resolveStageFoldConfig({}),
+  reasoningGuard: resolveReasoningGuardConfig({}),
+  policy: resolvePolicyConfig({}),
 }
 
 const ERROR_RE = /\b(?:error|errors|err|failed|failure|fatal|panic|exception|denied|refused|timeout|timed out|warn|warning)\b|失败|错误|异常|超时|拒绝|中断|报错/i
 
-function toList(value, fallback) {
-  if (Array.isArray(value)) {
-    const list = value.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim())
-    return list.length > 0 ? list : fallback
-  }
-  if (typeof value === 'string' && value.trim()) {
-    return value.split(',').map((item) => item.trim()).filter(Boolean)
-  }
-  return fallback
-}
-
-function clampInt(value, min, max, fallback) {
-  const number = Number(value)
-  if (!Number.isFinite(number)) return fallback
-  return Math.min(max, Math.max(min, Math.floor(number)))
-}
-
-function resolveConfig(raw) {
+export function resolveConfig(raw) {
   const input = raw && typeof raw === 'object' ? raw : {}
   const mode = MODES.includes(input.mode) ? input.mode : DEFAULT_CONFIG.mode
   const language = LANGS.includes(input.language) ? input.language : DEFAULT_CONFIG.language
@@ -214,6 +219,9 @@ function resolveConfig(raw) {
     headLines: clampInt(foldingInput.headLines, 4, 200, DEFAULT_CONFIG.folding.headLines),
     tailLines: clampInt(foldingInput.tailLines, 0, 100, DEFAULT_CONFIG.folding.tailLines),
     maxErrorLines: clampInt(foldingInput.maxErrorLines, 0, 100, DEFAULT_CONFIG.folding.maxErrorLines),
+    readbackAdaptive: foldingInput.readbackAdaptive !== false,
+    readbackWindowSec: clampInt(foldingInput.readbackWindowSec, 10, 3600, DEFAULT_CONFIG.folding.readbackWindowSec),
+    readbackMaxBoost: clampInt(foldingInput.readbackMaxBoost, 1, 4, DEFAULT_CONFIG.folding.readbackMaxBoost),
     exemptTools: toList(foldingInput.exemptTools, DEFAULT_CONFIG.folding.exemptTools),
   }
   if (folding.enabled && folding.maxToolChars <= 0) folding.maxToolChars = DEFAULT_CONFIG.folding.maxToolChars
@@ -231,8 +239,19 @@ function resolveConfig(raw) {
   }
 
   const project = resolveProjectConfig(input.project)
+  const shadow = resolveShadowConfig(input.shadow)
+  const ingress = resolveIngressConfig(input.ingress)
+  const localCut = resolveLocalCutConfig(input.localCut)
+  const loopGuard = resolveLoopGuardConfig(input.loopGuard)
+  const stageFold = resolveStageFoldConfig(input.stageFold)
+  const reasoningGuard = resolveReasoningGuardConfig(input.reasoningGuard)
+  const policy = {
+    ...resolvePolicyConfig(input.policy),
+    rates: ingress.economics.rates,
+    cacheWriteMultiplier: ingress.economics.cacheWriteMultiplier,
+  }
 
-  return { mode, language, answerBudgetChars: budget, rules, folding, dedupe, spill, project }
+  return { mode, language, answerBudgetChars: budget, rules, folding, dedupe, spill, project, shadow, ingress, localCut, loopGuard, stageFold, reasoningGuard, policy }
 }
 
 function plainConfig(config) {
@@ -245,6 +264,17 @@ function plainConfig(config) {
     dedupe: { ...config.dedupe },
     spill: { ...config.spill },
     project: { ...config.project, ignoreDirs: [...config.project.ignoreDirs] },
+    shadow: { ...config.shadow },
+    ingress: { ...config.ingress, exemptTools: [...config.ingress.exemptTools] },
+    localCut: { ...config.localCut, midTurn: { ...config.localCut.midTurn } },
+    stageFold: { ...config.stageFold },
+    reasoningGuard: { ...config.reasoningGuard },
+    policy: { ...config.policy },
+    loopGuard: {
+      ...config.loopGuard,
+      exemptTools: [...config.loopGuard.exemptTools],
+      transparentTools: [...config.loopGuard.transparentTools],
+    },
   }
 }
 
@@ -281,6 +311,9 @@ const ADAPTIVE_EXTRA_EN = [
   '- The adaptive mode adjusts folding thresholds and dedupe rules deterministically from the task type without an extra model call.',
   '- Regardless of how strict the mode is, never drop error evidence or code evidence needed to complete the current task.',
 ].join('\n')
+
+const STAGE_FOLD_LINE_ZH = '- 需要压缩旧阶段时，可调用 `frugal_fold`：先用 action=list 查看可折叠的旧工具轮区间，再用 action=fold 提交摘要。摘要必须保留关键结论、证据与未完成项；不要折叠最近几轮或当前任务的关键证据。'
+const STAGE_FOLD_LINE_EN = '- When an old stage needs compression, call `frugal_fold`: use action=list to inspect foldable old tool-round ranges, then action=fold with a summary. Keep key conclusions, evidence, and unfinished items; do not fold the most recent rounds or evidence still needed for the current task.'
 
 // Task mode is a guarantee, not a suggestion: it lifts the fold floor, keeps
 // more lines, and turns dedupe off so accuracy never depends on looking back.
@@ -336,6 +369,7 @@ function sectionText(config) {
     task ? (zh ? TASK_EXTRA_ZH : TASK_EXTRA_EN) : '',
     adaptive ? (zh ? ADAPTIVE_EXTRA_ZH : ADAPTIVE_EXTRA_EN) : '',
     config.folding.enabled ? foldLine(config.language) : '',
+    config.stageFold?.enabled ? (zh ? STAGE_FOLD_LINE_ZH : STAGE_FOLD_LINE_EN) : '',
     config.mode === 'strict' ? (zh ? ZH_STRICT_EXTRA : EN_STRICT_EXTRA) : '',
     task ? '' : budgetLine(config.language, config.answerBudgetChars),
   ].filter(Boolean).join('\n')
@@ -471,7 +505,26 @@ function modeLabel(mode, language) {
 const CHARS_PER_TOKEN_ESTIMATE = 3
 
 function emptyCounters() {
-  return { folds: 0, dedupes: 0, structured: 0, restores: 0, originalChars: 0, finalChars: 0, savedChars: 0 }
+  return {
+    folds: 0,
+    dedupes: 0,
+    structured: 0,
+    restores: 0,
+    boosted: 0,
+    cuts: 0,
+    midCuts: 0,
+    cutOriginalChars: 0,
+    cutSavedChars: 0,
+    stageFolds: 0,
+    stageFoldOriginalChars: 0,
+    stageFoldSavedChars: 0,
+    l1Folds: 0,
+    l1SavedChars: 0,
+    originalChars: 0,
+    finalChars: 0,
+    savedChars: 0,
+    measuredSavedTokens: 0,
+  }
 }
 
 function addCounters(target, source) {
@@ -492,6 +545,16 @@ function readCounters(raw) {
     dedupes: count('dedupes'),
     structured: count('structured'),
     restores: count('restores'),
+    boosted: count('boosted'),
+    cuts: count('cuts'),
+    midCuts: count('midCuts'),
+    cutOriginalChars: count('cutOriginalChars'),
+    cutSavedChars: count('cutSavedChars'),
+    stageFolds: count('stageFolds'),
+    stageFoldOriginalChars: count('stageFoldOriginalChars'),
+    stageFoldSavedChars: count('stageFoldSavedChars'),
+    l1Folds: count('l1Folds'),
+    l1SavedChars: count('l1SavedChars'),
     originalChars,
     finalChars,
     savedChars,
@@ -504,7 +567,15 @@ function estimateTokensSaved(savedChars) {
 
 function publicCounters(counters) {
   // `chars` 保留为 v1 以来累计节省字符的 API 兼容别名；`tokensSaved` 为固定比例估算。
-  return { ...counters, chars: counters.savedChars, tokensSaved: estimateTokensSaved(counters.savedChars) }
+  return {
+    ...counters,
+    chars: counters.savedChars,
+    tokensSaved: estimateTokensSaved(counters.savedChars),
+    cutTokensSaved: estimateTokensSaved(counters.cutSavedChars),
+    stageFoldTokensSaved: estimateTokensSaved(counters.stageFoldSavedChars),
+    measuredTokensSaved: Math.max(0, Math.floor(Number(counters.measuredSavedTokens) || 0)),
+    tokensSavedSource: 'estimate',
+  }
 }
 
 const shared = {
@@ -584,7 +655,7 @@ function applyCounterDelta(sessionId, delta) {
   scheduleStats()
 }
 
-function recordObservation(sessionId, { kind = null, structured = false, originalChars = 0, finalChars = 0 } = {}) {
+function recordObservation(sessionId, { kind = null, structured = false, boosted = false, originalChars = 0, finalChars = 0, savedTokens = 0 } = {}) {
   const original = Math.max(0, Math.floor(Number(originalChars) || 0))
   if (original <= 0) return
   const final = Math.max(0, Math.min(original, Math.floor(Number(finalChars) || 0)))
@@ -592,9 +663,15 @@ function recordObservation(sessionId, { kind = null, structured = false, origina
   delta.originalChars = original
   delta.finalChars = final
   delta.savedChars = original - final
-  if (kind === 'fold') delta.folds = 1
+  delta.measuredSavedTokens = Math.max(0, Math.floor(Number(savedTokens) || 0))
+  if (kind === 'fold' || kind === 'ingress') delta.folds = 1
   else if (kind === 'dedupe') delta.dedupes = 1
-  if (kind === 'fold' && structured) delta.structured = 1
+  if ((kind === 'fold' || kind === 'ingress') && structured) delta.structured = 1
+  if ((kind === 'fold' || kind === 'ingress') && boosted) delta.boosted = 1
+  if (kind === 'ingress') {
+    delta.l1Folds = 1
+    delta.l1SavedChars = original - final
+  }
   applyCounterDelta(sessionId, delta)
 }
 
@@ -604,8 +681,29 @@ function recordRestore(sessionId) {
   applyCounterDelta(sessionId, delta)
 }
 
-function dshHome() {
-  return process.env.DSH_HOME || join(homedir(), '.dsh')
+function recordLocalCut({ sessionId, mode = 'idle', originalChars = 0, finalChars = 0, savedTokens = 0 } = {}) {
+  const original = Math.max(0, Math.floor(Number(originalChars) || 0))
+  if (original <= 0) return
+  const final = Math.max(0, Math.min(original, Math.floor(Number(finalChars) || 0)))
+  const delta = emptyCounters()
+  delta.cuts = 1
+  if (mode === 'mid-turn') delta.midCuts = 1
+  delta.cutOriginalChars = original
+  delta.cutSavedChars = original - final
+  delta.measuredSavedTokens = Math.max(0, Math.floor(Number(savedTokens) || 0))
+  applyCounterDelta(sessionId || 'global', delta)
+}
+
+function recordStageFold({ sessionId, originalChars = 0, finalChars = 0, savedTokens = 0 } = {}) {
+  const original = Math.max(0, Math.floor(Number(originalChars) || 0))
+  if (original <= 0) return
+  const final = Math.max(0, Math.min(original, Math.floor(Number(finalChars) || 0)))
+  const delta = emptyCounters()
+  delta.stageFolds = 1
+  delta.stageFoldOriginalChars = original
+  delta.stageFoldSavedChars = original - final
+  delta.measuredSavedTokens = Math.max(0, Math.floor(Number(savedTokens) || 0))
+  applyCounterDelta(sessionId || 'global', delta)
 }
 
 function spillDir() {
@@ -692,13 +790,19 @@ export async function pruneSpills(dir, options = {}, now = Date.now()) {
 
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
+  statsBridge.recordCut = recordLocalCut
+  statsBridge.recordStageFold = recordStageFold
   const state = {
     modes: new Map(),
     budgets: new Map(),
     seen: new Map(),
     tasks: new Map(),
+    pauses: new Set(),
+    spills: new Map(),
+    readbacks: new Map(),
   }
   const projectCache = new ProjectContextCache({ dshHome: dshHome(), config: config.project })
+  const loopGuard = createLoopGuard(config.loopGuard)
 
   shared.file = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'frugal-stats.json')
   loadStats()
@@ -707,6 +811,8 @@ export function apply(ctx, rawConfig) {
   // at most once an hour while the plugin keeps writing new ones.
   lastSpillPrune = Date.now()
   void pruneSpills(spillDir(), config.spill).catch(() => {})
+  void pruneShadow(config.shadow).catch(() => {})
+  void preloadSessionStates().catch(() => {})
 
   ctx.effect(() => () => {
     if (shared.timer) {
@@ -719,8 +825,91 @@ export function apply(ctx, rawConfig) {
   const configEditor = ctx.get('configEditor')
   const entry = ctx.fiber?.entry
 
-  const modeOf = (sessionId) => (sessionId && state.modes.has(sessionId) ? state.modes.get(sessionId) : config.mode)
-  const budgetOf = (sessionId) => (sessionId && state.budgets.has(sessionId) ? state.budgets.get(sessionId) : config.answerBudgetChars)
+  const modeOf = (sessionId) => {
+    const persisted = sessionId ? getSessionState(sessionId).mode : undefined
+    if (persisted) return persisted
+    return sessionId && state.modes.has(sessionId) ? state.modes.get(sessionId) : config.mode
+  }
+  const budgetOf = (sessionId) => {
+    const persisted = sessionId ? getSessionState(sessionId).budget : undefined
+    if (Number.isFinite(persisted)) return persisted
+    return sessionId && state.budgets.has(sessionId) ? state.budgets.get(sessionId) : config.answerBudgetChars
+  }
+  const pausedOf = (sessionId) => Boolean(sessionId && (getSessionState(sessionId).paused || state.pauses.has(sessionId)))
+  const readbackKey = (sessionId, tool, type) => `${sessionId}|${tool}|${type || 'text'}`
+
+  // 回读感知：模型主动读回落盘原文，说明这次折叠可能折过头了。
+  // 在窗口内按回读次数给同一会话、同一工具/输出类型的后续阈值加一个保守倍数
+  //（1 次回读 → 最多倍数的一半提升，2 次及以上 → 完整倍数），过期自动回落。
+  const boostFor = (sessionId, tool, type, now) => {
+    if (!config.folding.readbackAdaptive) return 1
+    const entry = state.readbacks.get(readbackKey(sessionId, tool, type))
+    if (!entry || !entry.lastAt) return 1
+    if (now - entry.lastAt > config.folding.readbackWindowSec * 1000) return 1
+    const weight = Math.min(1, entry.count / 2)
+    return 1 + (config.folding.readbackMaxBoost - 1) * weight
+  }
+  const rememberSpill = (path, meta) => {
+    if (!path) return
+    const key = resolvePath(path)
+    state.spills.delete(key)
+    state.spills.set(key, meta)
+    while (state.spills.size > 2000) {
+      const oldest = state.spills.keys().next().value
+      if (oldest === undefined) break
+      state.spills.delete(oldest)
+    }
+  }
+  const economicsState = new Map()
+  const estimatorsState = new Map()
+  const usageTotals = new Map()
+  const activeWorkState = new Map()
+  const subagentStats = new Map()
+  const lastTableBySession = new Map()
+  const activeWorkFor = (sessionId) => {
+    if (!sessionId) return new ActiveWorkTracker()
+    let tracker = activeWorkState.get(sessionId)
+    if (!tracker) {
+      tracker = new ActiveWorkTracker({ hysteresisSteps: 2, idleSteps: 2 })
+      activeWorkState.set(sessionId, tracker)
+      if (activeWorkState.size > 500) activeWorkState.delete(activeWorkState.keys().next().value)
+    }
+    return tracker
+  }
+  const estimatorsFor = (sessionId) => {
+    if (!sessionId) return new SessionEstimators()
+    let estimators = estimatorsState.get(sessionId)
+    if (!estimators) {
+      estimators = new SessionEstimators()
+      estimatorsState.set(sessionId, estimators)
+      if (estimatorsState.size > 500) estimatorsState.delete(estimatorsState.keys().next().value)
+    }
+    return estimators
+  }
+  const recordReadback = (path, now) => {
+    if (!path) return
+    const meta = state.spills.get(resolvePath(path))
+    if (meta?.sessionId) {
+      const econ = economicsState.get(meta.sessionId) || createEconomicsState(config.ingress.economics)
+      econ.qOffload = updateQOffload(econ.qOffload, { readback: true }, config.ingress.economics)
+      econ.readbacks = (econ.readbacks || 0) + 1
+      economicsState.set(meta.sessionId, econ)
+      estimatorsFor(meta.sessionId).observeReadback()
+    }
+    if (!config.folding.readbackAdaptive) return
+    if (!meta) return
+    const key = readbackKey(meta.sessionId, meta.tool, meta.type)
+    const windowMs = config.folding.readbackWindowSec * 1000
+    const previous = state.readbacks.get(key)
+    const fresh = previous && now - previous.lastAt <= windowMs ? previous.count : 0
+    state.readbacks.delete(key)
+    state.readbacks.set(key, { count: Math.min(4, fresh + 1), lastAt: now })
+    while (state.readbacks.size > 2000) {
+      const oldest = state.readbacks.keys().next().value
+      if (oldest === undefined) break
+      state.readbacks.delete(oldest)
+    }
+  }
 
   const bucketFor = (sessionId) => {
     let bucket = state.seen.get(sessionId)
@@ -745,7 +934,362 @@ export function apply(ctx, rawConfig) {
     state.budgets.delete(agent.id)
     state.seen.delete(agent.id)
     state.tasks.delete(agent.id)
+    state.pauses.delete(agent.id)
+    loopGuard.reset(agent.id)
+    midTurnState.delete(agent.id)
+    for (const key of [...state.readbacks.keys()]) {
+      if (key.startsWith(`${agent.id}|`)) state.readbacks.delete(key)
+    }
   })
+
+  // L2-lite：agent 空闲后，把较旧的工具结果原地压缩成摘要卡片。
+  // 与 live-compact 并存时由其工具/引擎检测自动让位；只在内存里做去重调度。
+  let localCutDisposed = false
+  const localCutPending = new Set()
+  const midTurnState = new Map()
+  ctx.effect(() => () => {
+    localCutDisposed = true
+    shutdownWorker()
+  }, 'frugal: local cut dispose')
+  const scheduleLocalCut = (agent) => {
+    if (localCutDisposed) return
+    const key = agent?.session?.id ?? agent?.id
+    if (!key || localCutPending.has(key)) return
+    localCutPending.add(key)
+    void (async () => {
+      // 先尝试自动阶段折叠（多轮合并成一张卡），再对剩余旧轮做 L2 小切。
+      try {
+        await runAutoStageFold(ctx, agent, config, {
+          isDisposed: () => localCutDisposed,
+          recordStageFold,
+          logger: ctx.logger,
+          policy: config.policy,
+          estimators: estimatorsFor(agent?.session?.id ?? agent?.id),
+        })
+      } catch { /* ignore */ }
+      try {
+        await runLocalCutMaintenance(ctx, agent, config, {
+          isDisposed: () => localCutDisposed,
+          recordCut: recordLocalCut,
+          logger: ctx.logger,
+          policy: config.policy,
+          estimators: estimatorsFor(agent?.session?.id ?? agent?.id),
+        })
+      } catch { /* ignore */ }
+    })().finally(() => localCutPending.delete(key))
+  }
+  ctx.on('agent/status', (payload) => {
+    rememberAgent(payload?.agent)
+    void loadSessionState(payload?.agent?.session?.id)
+    if (payload?.status === 'idle') scheduleLocalCut(payload.agent)
+  })
+  // 官方压缩摘要落盘备份；frugal_context 仍可从会话日志按 compactionId/seq 回读。
+  // 同时记录最近一次 assistant/message 的 usage，供 dock 显示实时上下文与缓存命中率。
+  const liveUsage = new Map()
+  ctx.on('session/event', (session, event) => {
+    void loadSessionState(session?.id)
+    if (event?.type === 'user/message' && session?.id) {
+      const tracker = activeWorkFor(session.id)
+      tracker.observeStep({ userTurn: true })
+      estimatorsFor(session.id).activeWork = tracker.isActive()
+    }
+    if (event?.type === 'compaction/summary') {
+      void writeOfficialSummaryBackup(session, event).catch(() => {})
+      if (session?.id) {
+        try {
+          const outTokens = Math.ceil(JSON.stringify(event.data ?? '').length / 3)
+          estimatorsFor(session.id).observeCompaction(outTokens, liveUsage.get(session.id)?.contextTokens || 0)
+        } catch { /* ignore */ }
+      }
+    }
+    if (event?.type === 'assistant/message' && event.data?.usage && session?.id) {
+      const u = event.data.usage
+      const prompt = (Number(u.inputTokens) || 0) + (Number(u.cacheReadTokens) || 0) + (Number(u.cacheWriteTokens) || 0)
+      if (prompt > 0) {
+        const cacheRead = Number(u.cacheReadTokens) || 0
+        const content = event.data?.message?.content
+        const hasToolCall = Array.isArray(content) && content.some((block) => block?.type === 'tool-call')
+        const tracker = activeWorkFor(session.id)
+        tracker.observeStep(hasToolCall ? { toolCall: true } : { finalAnswer: true })
+        estimatorsFor(session.id).activeWork = tracker.isActive()
+        liveUsage.set(session.id, {
+          contextTokens: prompt,
+          promptTokens: prompt,
+          cacheReadTokens: cacheRead,
+          cacheHitRate: cacheRead / prompt,
+          at: Date.now(),
+        })
+        const econ = economicsState.get(session.id) || createEconomicsState(config.ingress.economics)
+        econ.latestTokens = prompt
+        economicsState.set(session.id, econ)
+        estimatorsFor(session.id).observeStep(prompt)
+        // 真实用量累计（来自宿主 usage，不是字符估算）。
+        const totals = usageTotals.get(session.id) || {
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          steps: 0,
+          lastAt: 0,
+        }
+        totals.inputTokens += Number(u.inputTokens) || 0
+        totals.cacheReadTokens += cacheRead
+        totals.cacheWriteTokens += Number(u.cacheWriteTokens) || 0
+        totals.outputTokens += Number(u.outputTokens) || 0
+        totals.steps += 1
+        totals.lastAt = Date.now()
+        usageTotals.set(session.id, totals)
+        if (usageTotals.size > 500) usageTotals.delete(usageTotals.keys().next().value)
+        // 子代理统计：按子会话累计真实 usage，供 /frugal/api 的 subagents 字段查看。
+        if (session.header?.origin === 'subagent') {
+          const sub = subagentStats.get(session.id) || {
+            sessionId: session.id,
+            parentSession: session.header?.parentSession || null,
+            promptTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            steps: 0,
+            lastAt: 0,
+          }
+          sub.promptTokens += prompt
+          sub.cacheReadTokens += cacheRead
+          sub.cacheWriteTokens += Number(u.cacheWriteTokens) || 0
+          sub.outputTokens += Number(u.outputTokens) || 0
+          sub.steps += 1
+          sub.lastAt = Date.now()
+          subagentStats.set(session.id, sub)
+          if (subagentStats.size > 500) subagentStats.delete(subagentStats.keys().next().value)
+        }
+        if (liveUsage.size > 200) liveUsage.delete(liveUsage.keys().next().value)
+      }
+    }
+  })
+
+  // L3 模型提示：在请求末尾临时附加一条 notice，提示模型可调用 frugal_fold。
+  // 不写入会话日志；模型不调用则继续回答。与 live-compact 的临时 notice 对齐。
+  const sessionAgents = new Map()
+  const noticeState = new Map()
+  let llmMarkers = null
+  void (async () => {
+    try {
+      const { loadLlm } = await import('./lib/compaction/adapter.js')
+      const llm = await loadLlm()
+      if (llm && typeof llm.createUserMessage === 'function') {
+        llmMarkers = {
+          createUserMessage: llm.createUserMessage,
+          isAgentLoopRequest: llm.isAgentLoopRequest,
+          markAgentLoopRequest: llm.markAgentLoopRequest,
+        }
+      }
+    } catch { /* 宿主 llm 包不可用时跳过 notice */ }
+  })()
+  const rememberAgent = (agent) => {
+    const id = agent?.session?.id
+    if (!id) return
+    sessionAgents.set(id, agent)
+    if (sessionAgents.size > 200) sessionAgents.delete(sessionAgents.keys().next().value)
+  }
+  const buildFoldNotice = (agent) => {
+    if (!agent || !agent.session) return ''
+    const stageFold = config.stageFold
+    if (!stageFold || !stageFold.enabled || stageFold.notice !== true) return ''
+    if (pausedOf(agent.session.id)) return ''
+        if (reasoningGuardActive(config.reasoningGuard, agent.session) && sessionHasProtectedReasoning(agent.session)) return ''
+    const meter = (() => { try { return ctx.get?.('tokenMeter') } catch { return undefined } })()
+    if (!meter || typeof meter.measure !== 'function' || typeof meter.estimateMessage !== 'function') return ''
+    let totalTokens = 0
+    try { totalTokens = Number(meter.measure(agent.session)?.totalTokens) || 0 } catch { return '' }
+    if (totalTokens < stageFold.noticeMinTokens) return ''
+    const now = Date.now()
+    const last = noticeState.get(agent.session.id)
+    if (last && now - last.at < stageFold.noticeCooldownMs) return ''
+    let ranges
+    try { ranges = collectFoldableRanges(agent.session, stageFold, meter) } catch { return '' }
+    if (ranges.length === 0) return ''
+    const text = buildFoldNoticeText({
+      ranges,
+      totalTokens,
+      maxSummaryChars: stageFold.maxSummaryChars,
+      minSavedTokens: stageFold.noticeMinSavedTokens,
+      language: config.language,
+    })
+    if (!text) return ''
+    noticeState.set(agent.session.id, { at: now })
+    return text
+  }
+  const llmService = (() => { try { return ctx.get?.('llm') ?? ctx.llm } catch { return undefined } })()
+  const NOTICE_DISABLED_KEY = Symbol.for('dsh-frugal.notice.disabled')
+  globalThis[NOTICE_DISABLED_KEY] = config.stageFold?.notice !== true
+  if (llmService && typeof llmService.stream === 'function') {
+    const key = typeof llmService.streamWithRegistration === 'function' ? 'streamWithRegistration' : 'stream'
+    const FRUGAL_WRAPPER = Symbol.for('dsh-frugal.notice.wrapper')
+    const FRUGAL_ORIGINAL = Symbol.for('dsh-frugal.notice.original')
+    const current = llmService[key]
+    const proto = Object.getPrototypeOf(llmService)
+    const protoMethod = proto && typeof proto[key] === 'function' ? proto[key] : undefined
+    // 如果当前挂的是旧版 frugal wrapper（没有新符号），优先用原型上的原始方法绕过它，
+    // 避免重载后旧 wrapper 继续追加 notice。
+    const original = current?.[FRUGAL_WRAPPER]
+      ? current[FRUGAL_ORIGINAL]
+      : (protoMethod && current !== protoMethod ? protoMethod : current)
+    const hadOwn = Object.prototype.hasOwnProperty.call(llmService, key)
+    const descriptor = hadOwn ? Object.getOwnPropertyDescriptor(llmService, key) : undefined
+    // 插件重载时旧实例的 wrapper 可能仍挂在 llm 服务上；用全局 active 标记让旧 wrapper 失效。
+    const NOTICE_ACTIVE_KEY = Symbol.for('dsh-frugal.notice.active')
+    const noticeInstanceId = randomUUID()
+    globalThis[NOTICE_ACTIVE_KEY] = noticeInstanceId
+    const wrapped = function (options, ...rest) {
+      let request = options
+      try {
+        if (globalThis[NOTICE_ACTIVE_KEY] === noticeInstanceId
+            && options?.sessionId && Array.isArray(options.messages) && options.messages.length > 0
+            && (typeof llmMarkers?.isAgentLoopRequest !== 'function' || llmMarkers.isAgentLoopRequest(options))) {
+          const agent = sessionAgents.get(options.sessionId)
+          const route = detectStatelessResponsesRoute({
+            api: options.api,
+            provider: options.provider,
+            stateless: options.stateless,
+            store: options.store,
+            cache: options.cache,
+          })
+          // 无状态完整重放的 Responses 路由不保留前缀缓存：跳过首轮前缀与临时 notice。
+          const notice = route.statelessResponses ? '' : buildFoldNotice(agent)
+          let prefixMessage = null
+          let noticeMessage = null
+          // 首轮前缀优化：新会话/独立子代理的首个请求把工作区指令与技能目录提示放到最前，
+          // 让后续步骤复用同一前缀缓存（默认关闭，由 policy.firstStepPrefix 开启）。
+          const firstStep = !options.messages.some((message) => message?.role === 'assistant')
+          if (config.policy?.firstStepPrefix === true && firstStep && !route.statelessResponses) {
+            const prefixText = config.policy.firstStepPrefixText
+              || '[dsh-frugal 首轮前缀] 优先读取工作区指令与技能目录；后续步骤复用此前缀缓存。'
+            const prefix = typeof llmMarkers?.createUserMessage === 'function'
+              ? llmMarkers.createUserMessage({
+                  content: [{ type: 'text', text: prefixText }],
+                  source: { kind: 'frugal-first-step-prefix' },
+                })
+              : {
+                  id: randomUUID(),
+                  role: 'user',
+                  content: [{ type: 'text', text: prefixText }],
+                  source: { kind: 'frugal-first-step-prefix' },
+                }
+            prefixMessage = prefix
+          }
+          if (notice) {
+            const message = typeof llmMarkers?.createUserMessage === 'function'
+              ? llmMarkers.createUserMessage({
+                  content: [{ type: 'text', text: notice }],
+                  source: { kind: 'frugal-fold-notice' },
+                })
+              : {
+                  id: randomUUID(),
+                  role: 'user',
+                  content: [{ type: 'text', text: notice }],
+                  source: { kind: 'frugal-fold-notice' },
+                }
+            noticeMessage = message
+          }
+          if (prefixMessage || noticeMessage) {
+            // 首轮前缀插到第一条非 system 消息之前；notice 仍追加在末尾（不写入会话日志）。
+            const firstNonSystem = options.messages.findIndex((message) => message?.role !== 'system')
+            const insertAt = firstNonSystem === -1 ? options.messages.length : firstNonSystem
+            const list = [...options.messages]
+            if (prefixMessage) list.splice(insertAt, 0, prefixMessage)
+            if (noticeMessage) list.push(noticeMessage)
+            const messages = Object.freeze(list)
+            request = typeof llmMarkers?.markAgentLoopRequest === 'function'
+              ? Object.freeze(llmMarkers.markAgentLoopRequest({ ...options, messages }))
+              : Object.freeze({ ...options, messages })
+          }
+        }
+      } catch { /* notice 失败不影响正常请求 */ }
+      return Reflect.apply(original, this, [request, ...rest])
+    }
+    wrapped[FRUGAL_WRAPPER] = true
+    wrapped[FRUGAL_ORIGINAL] = original
+    Object.defineProperty(llmService, key, { configurable: true, writable: true, value: wrapped })
+    ctx.effect(() => () => {
+      if (globalThis[NOTICE_ACTIVE_KEY] === noticeInstanceId) delete globalThis[NOTICE_ACTIVE_KEY]
+      if (globalThis[NOTICE_DISABLED_KEY] === (config.stageFold?.notice !== true)) delete globalThis[NOTICE_DISABLED_KEY]
+      if (llmService[key] !== wrapped) return
+      if (hadOwn && descriptor) Object.defineProperty(llmService, key, descriptor)
+      else delete llmService[key]
+    }, 'frugal: fold notice')
+  }
+
+  // 轮中小切：在一个工具步刚完成、下一步即将开始时，若上下文达到轮中阈值，
+  // 复用同一套 compaction/prune + tool/result 替换协议压缩更旧的工具结果。
+  // 只在完整工具步之后触发，保留最近 keepRounds 轮，错误/非文本结果不动。
+  const maybeMidTurnCut = async (payload, next) => {
+    const agent = payload?.agent
+    const session = agent?.session
+    const midTurn = config.localCut?.midTurn
+    if (!config.localCut?.enabled || !midTurn?.enabled || !agent || !session) return next()
+    if (agent.status !== 'running' || payload?.signal?.aborted) return next()
+    if (!Number.isSafeInteger(payload?.turn) || !Number.isSafeInteger(payload?.step) || payload.step < 2) return next()
+    if (Array.isArray(payload?.messages) && payload.messages.length > 0) return next()
+    if (agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length) return next()
+    const key = session.id ?? agent.id
+    if (!key || localCutPending.has(key)) return next()
+    const revision = session.seq
+    if (!Number.isSafeInteger(revision) || revision < 2) return next()
+
+    const decision = await next()
+    if (decision?.kind !== 'enter') return decision
+    if (localCutDisposed || agent.session !== session || agent.status !== 'running' || payload?.signal?.aborted) return decision
+    if (session.seq !== revision) return decision
+    const end = session.eventAt(revision - 1)
+    const tool = session.eventAt(revision - 2)
+    if (end?.type !== 'step/end' || end.data?.turn !== payload.turn || end.data?.step !== payload.step - 1) return decision
+    if (tool?.type !== 'tool/result') return decision
+    const nodes = session.surface?.nodes
+    const lastSurface = nodes && typeof nodes.at === 'function' ? nodes.at(-1) : [...(nodes || [])].pop()
+    if (lastSurface !== tool.seq) return decision
+
+    let turnState = midTurnState.get(agent.id ?? key)
+    if (!turnState || turnState.turn !== payload.turn) {
+      turnState = { turn: payload.turn, cuts: 0, lastStep: -Infinity }
+      midTurnState.set(agent.id ?? key, turnState)
+    }
+    if (turnState.cuts >= midTurn.maxPerTurn) return decision
+    if (payload.step - turnState.lastStep < midTurn.stepGap) return decision
+    turnState.lastStep = payload.step
+    localCutPending.add(key)
+    try {
+      const result = await runLocalCutMaintenance(ctx, agent, config, {
+        allowRunning: true,
+        mode: 'mid-turn',
+        minTokens: midTurn.minTokens,
+        maxPerRun: midTurn.maxPerRun,
+        isDisposed: () => localCutDisposed,
+        recordCut: recordLocalCut,
+        logger: ctx.logger,
+        policy: config.policy,
+        estimators: estimatorsFor(agent?.session?.id ?? agent?.id),
+        activeWork: true,
+      })
+      if (result.cuts > 0) turnState.cuts += result.cuts
+      // 轮中也在 L2 之后尝试一次自动阶段折叠（受 autoCooldownMs 限制），
+      // 不依赖模型主动调用 frugal_fold。
+      try {
+        await runAutoStageFold(ctx, agent, config, {
+          allowRunning: true,
+          mode: 'mid-turn',
+          recordStageFold,
+          logger: ctx.logger,
+          policy: config.policy,
+          estimators: estimatorsFor(agent?.session?.id ?? agent?.id),
+          activeWork: true,
+        })
+      } catch { /* ignore */ }
+    } catch {
+      /* 轮中小切失败不影响本步继续 */
+    } finally {
+      localCutPending.delete(key)
+    }
+    return decision
+  }
 
   // Track the latest user request per agent for deterministic adaptive
   // classification. A pre-step payload may contain a message batch or the
@@ -754,6 +1298,9 @@ export function apply(ctx, rawConfig) {
   // No extra model call is made and nothing is added to the system prompt
   // from this per-turn state (keeping the prefix cache stable).
   ctx.on('agent/pre-step', async (payload, next) => {
+    if (loopGuard.shouldReject(payload?.agent?.id, payload?.messages)) {
+      return { kind: 'reject' }
+    }
     try {
       const id = payload?.agent?.id
       const messages = Array.isArray(payload?.messages) ? payload.messages : []
@@ -781,7 +1328,7 @@ export function apply(ctx, rawConfig) {
     } catch {
       /* task hints are best-effort and never block a step */
     }
-    return next()
+    return maybeMidTurnCut(payload, next)
   })
 
   const describeChanged = (changed) => {
@@ -924,22 +1471,41 @@ export function apply(ctx, rawConfig) {
     },
   }), 'frugal: project_context tool')
 
+  ctx.effect(() => ctx.tools.register(createContextTool(ctx, config)), 'frugal: frugal_context tool')
+  ctx.effect(() => ctx.tools.register(createStageFoldTool(ctx, config, recordStageFold)), 'frugal: frugal_fold tool')
+
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
+    rememberAgent(exec?.agent)
+    {
+      const sid = exec?.agent?.session?.id
+      const tracker = activeWorkFor(sid)
+      tracker.observeStep({ toolCall: true })
+      estimatorsFor(sid).activeWork = tracker.isActive()
+    }
+    const loop = loopGuard.observe(exec, result)
+    if (loop) {
+      const text = `[dsh-frugal 循环保护] 疑似循环，已停止：${loop.reason}。请停止重复调用，向用户汇报当前状态与阻塞点。`
+      return {
+        kind: 'block',
+        feedback: [{ type: 'text', text }],
+        ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}),
+      }
+    }
     try {
       if (decision.kind !== 'accept') return decision
       if (decision.value !== undefined) return decision
       if (!result) return decision
       const hookSessionId = exec.agent?.session?.id ?? exec.agent?.id ?? 'global'
+      const now = Date.now()
+      const readingSpill = exec.name === 'read' && isSpillPath(spillPathFromToolArgs(exec.arguments))
       // read 是豁免折叠的工具，但读取 thrift-spill 原文时单独记录“原文恢复次数”。
-      if (
-        exec.name === 'read'
-        && !result.isError
-        && isSpillPath(spillPathFromToolArgs(exec.arguments))
-      ) {
+      if (readingSpill && !result.isError) {
         recordRestore(hookSessionId)
+        recordReadback(spillPathFromToolArgs(exec.arguments), now)
       }
-      if (config.folding.exemptTools.includes(exec.name)) return decision
+      // 会话级暂停：保留原文，不折叠、不去重、不新落盘。
+      if (pausedOf(hookSessionId)) return decision
       const content = decision.content ?? result.content
       if (!Array.isArray(content)) return decision
       const originalLen = measureText(content)
@@ -947,11 +1513,18 @@ export function apply(ctx, rawConfig) {
 
       const sessionId = hookSessionId
       const sessionMode = modeOf(sessionId)
-      const now = Date.now()
       const fullText = content
         .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
         .map((block) => block.text)
         .join('\n\n')
+      if (readingSpill) {
+        try {
+          const binding = await readPreviewBinding(spillPathFromToolArgs(exec.arguments))
+          if (binding?.spillSha256 && binding?.spillLength === fullText.length && sha256Hex(fullText) !== binding.spillSha256) {
+            ctx.logger?.warn?.(`frugal: spill preview binding mismatch for ${spillPathFromToolArgs(exec.arguments)}`)
+          }
+        } catch { /* binding is best-effort */ }
+      }
       const toolArgs = exec.arguments ?? null
       const outputType = config.folding.structured
         ? detectOutputType({ toolName: exec.name, text: fullText, args: toolArgs })
@@ -961,6 +1534,12 @@ export function apply(ctx, rawConfig) {
         ? classifyTaskType({ taskText, toolName: exec.name, args: toolArgs, outputType, isError: Boolean(result.isError) })
         : 'general'
       const folding = effectiveFolding(config, sessionMode, taskType)
+      const baseThreshold = folding.maxToolChars
+      const boost = folding.enabled && baseThreshold > 0
+        ? boostFor(sessionId, exec.name, outputType || 'text', now)
+        : 1
+      const boostedThreshold = boost > 1
+      if (boostedThreshold) folding.maxToolChars = Math.min(1000000, Math.round(baseThreshold * boost))
       const dedupe = effectiveDedupe(config, sessionMode, taskType)
       const shouldTryFold = Boolean(folding.enabled && folding.maxToolChars > 0 && originalLen > folding.maxToolChars)
 
@@ -970,6 +1549,7 @@ export function apply(ctx, rawConfig) {
           await mkdir(dir, { recursive: true })
           const path = join(dir, `${now}-${sanitizeId(exec.callId)}.txt`)
           await writeFile(path, `# ${exec.name} @ ${new Date(now).toISOString()}\n\n${fullText}`, 'utf8')
+          rememberSpill(path, { sessionId, tool: exec.name, type: outputType || 'text', at: now })
           if (Date.now() - lastSpillPrune > 3600000) {
             lastSpillPrune = Date.now()
             void pruneSpills(dir, config.spill).catch(() => {})
@@ -982,6 +1562,123 @@ export function apply(ctx, rawConfig) {
       const spillNote = (spillPath, detail) => spillPath
         ? `\n\n[... dsh-frugal 已折叠 ${detail}；全文 ${fullText.length} 字符：${spillPath}，可用 read 的 offset/limit 按行读取 ...]\n\n`
         : `\n\n[... dsh-frugal 已折叠 ${detail}；落盘失败，需要细节请缩短输出后重跑 ...]\n\n`
+
+      // L1 入站归档：在结果进入上下文前，把超长输出归档为短预览 + 落盘指针。
+      // 与 live-compact 的 ingress offload 对齐：read 超过 readMaxChars 也会归档，
+      // 即使 read 在 folding.exemptTools 中；读取 thrift-spill 原文时跳过，避免递归。
+      {
+        const operation = classifyToolOperation(exec, result)
+        const isRead = operation.isRead
+        // lean/strict/off 用 ingress.minChars；task/adaptive 保守任务尊重更高的 folding.maxToolChars。
+        // read 使用独立的 readMaxChars，即使 read 在 folding.exemptTools 中也会归档。
+        const conservativeMode = sessionMode === 'task' || sessionMode === 'adaptive'
+        const ingressConfig = isRead
+          ? config.ingress
+          : { ...config.ingress, minChars: conservativeMode ? Math.max(config.ingress.minChars, folding.maxToolChars) : config.ingress.minChars }
+        const econ = economicsState.get(sessionId) || createEconomicsState(config.ingress.economics)
+        econ.carrySteps = (econ.carrySteps || 0) + 1
+        econ.qOffload = updateQOffload(econ.qOffload, { steps: 1 }, config.ingress.economics)
+        economicsState.set(sessionId, econ)
+        let ingress = ingressDecision(ingressConfig, exec.name, originalLen, { readingSpill, isError: result.isError === true, economics: econ, isRead })
+        // L4 物理刹车：原样追加新输出会触线时，提前归档新结果（append-only-pressure）。
+        if (!ingress && !readingSpill && config.policy?.brakingEnabled !== false) {
+          const windowTokens = Number(exec?.agent?.session?.header?.contextWindow) || Number(config.policy?.windowTokens) || 0
+          const braking = evaluateBraking({
+            totalTokens: econ.latestTokens || 0,
+            outputTokens: Math.ceil(originalLen / 3),
+            windowTokens,
+            outputReserveTokens: config.policy?.outputReserveTokens,
+            policy: config.policy,
+            estimators: estimatorsFor(sessionId),
+          })
+          if (braking.brake) ingress = { threshold: 0, reason: 'braking' }
+        }
+        if (ingress) {
+          const spillPath = await writeSpill()
+          const preview = buildIngressPreview(fullText, {
+            // 物理刹车时输出可能小于常规预览预算，按原文比例收紧预览，确保确实变短。
+            previewChars: ingress.reason === 'braking'
+              ? Math.min(config.ingress.previewChars, Math.max(400, Math.floor(originalLen / 3)))
+              : config.ingress.previewChars,
+            spillPath,
+            toolName: exec.name,
+            args: toolArgs,
+            type: outputType,
+            structured: config.folding.structured,
+            previousText: lastTableBySession.get(sessionId),
+          })
+          if (preview) {
+            // 实测预览收益：非 read 工具在归档前再按实际预览大小确认一次是否划算。
+            const measured = isRead || result.isError === true || ingress.reason === 'braking' || shouldOffloadMeasuredIngress({
+                rates: config.ingress.economics.rates,
+                cacheWriteMultiplier: config.ingress.economics.cacheWriteMultiplier,
+                latestTokens: econ.latestTokens || 0,
+                carrySteps: econ.carrySteps || 0,
+                totalTokens: Math.ceil(originalLen / 3),
+                previewTokens: Math.ceil(preview.text.length / 3),
+                qOffload: econ.qOffload ?? config.ingress.economics.qOffload,
+                readHardCapTokens: config.ingress.economics.readHardCapTokens,
+              })
+            if (measured) {
+              const nextContent = replaceTextBlocks(content, preview.text)
+              const finalLen = measureText(nextContent)
+              if (finalLen < originalLen) {
+                void logDecision({
+                  sessionId,
+                  layer: 'l1',
+                  action: 'archive',
+                  reason: ingress.reason,
+                  originalChars: originalLen,
+                  finalChars: finalLen,
+                  threshold: ingress.threshold,
+                })
+                if (spillPath) {
+                  const spillContent = `# ${exec.name} @ ${new Date(now).toISOString()}\n\n${fullText}`
+                  await writePreviewBinding(spillPath, {
+                    sha256: sha256Hex(fullText),
+                    spillSha256: sha256Hex(spillContent),
+                    spillLength: spillContent.length,
+                    previewSha256: sha256Hex(preview.text),
+                    callId: exec.callId,
+                    tool: exec.name,
+                    sessionId,
+                    kind: 'ingress',
+                  })
+                }
+                recordObservation(sessionId, {
+                  kind: 'ingress',
+                  structured: preview.strategy !== 'head-tail',
+                  boosted: boostedThreshold,
+                  originalChars: originalLen,
+                  finalChars: finalLen,
+                })
+                econ.carrySteps = 0
+                econ.archived = (econ.archived || 0) + 1
+                estimatorsFor(sessionId).observeArchive()
+                if (preview.strategy === 'numeric-table' || preview.strategy === 'numeric-table-delta') {
+                  lastTableBySession.set(sessionId, fullText)
+                  if (lastTableBySession.size > 500) lastTableBySession.delete(lastTableBySession.keys().next().value)
+                }
+                return {
+                  kind: 'accept',
+                  content: nextContent,
+                  ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}),
+                }
+              }
+            } else {
+              void logDecision({
+                sessionId,
+                layer: 'l1',
+                action: 'skip',
+                reason: 'measured-unprofitable',
+                originalChars: originalLen,
+                threshold: ingress.threshold,
+              })
+            }
+          }
+        }
+      }
+      if (config.folding.exemptTools.includes(exec.name)) return decision
 
       // 错误结果不走普通折叠/去重：不做随便截断，而是使用安全错误折叠，
       // 保留错误摘要、关键堆栈、重复错误引用和尾部汇总，并同样落盘全文。
@@ -999,7 +1696,7 @@ export function apply(ctx, rawConfig) {
           recordObservation(sessionId, { originalChars: originalLen, finalChars: originalLen })
           return decision
         }
-        recordObservation(sessionId, { kind: 'fold', originalChars: originalLen, finalChars: finalLen })
+        recordObservation(sessionId, { kind: 'fold', boosted: boostedThreshold, originalChars: originalLen, finalChars: finalLen })
         return {
           kind: 'accept',
           content: nextContent,
@@ -1075,6 +1772,7 @@ export function apply(ctx, rawConfig) {
       recordObservation(sessionId, {
         kind: folded ? 'fold' : null,
         structured: folded && structured,
+        boosted: boostedThreshold && folded,
         originalChars: originalLen,
         finalChars: finalLen,
       })
@@ -1091,8 +1789,8 @@ export function apply(ctx, rawConfig) {
 
   ctx.effect(() => ctx.commands.register({
     name: 'frugal',
-    description: '成本纪律：查看或切换档位（off/lean/task/strict/adaptive），设置本会话回答字数上限',
-    input: { hint: '[off|lean|task|strict|adaptive|budget <字数>|reset]' },
+    description: '成本纪律：查看或切换档位（off/lean/task/strict/adaptive），设置本会话回答字数上限，暂停/恢复本会话折叠',
+    input: { hint: '[off|lean|task|strict|adaptive|budget <字数>|pause|resume|compact|reset]' },
     handler: async (invocation) => {
       await loadStats()
       const sessionId = invocation.agent?.id
@@ -1124,8 +1822,9 @@ export function apply(ctx, rawConfig) {
               mode === 'task' ? '任务模式：折叠阈值 ≥20000、关去重、忽略字数预算，优先完成度与准确度。' : '',
               mode === 'adaptive' ? '自适应模式：按任务文本、工具名、参数、输出类型与失败状态确定性分类（简单问答/网页修改/多文件重构/Debug/测试/Git 操作/数据分析/复杂项目开发）；无法判定时采用通用保守策略，不额外调用模型。' : '',
               `回答预算：${budget > 0 ? `≤ ${budget} 字` : '不限制'}`,
-              `本会话累计：折叠 ${stat.folds} 次（结构化 ${stat.structured} 次）、去重 ${stat.dedupes} 次、原文恢复 ${stat.restores} 次、少送入上下文 ${stat.savedChars} 字符（约 ${stat.tokensSaved} Token，按 3 字符/Token 估算）`,
-              '用法：/frugal off|lean|task|strict|adaptive | /frugal budget 300 | /frugal reset',
+              `本会话折叠：${pausedOf(sessionId) ? '已暂停（/frugal resume 恢复）' : '进行中（/frugal pause 可暂停）'}`,
+              `本会话累计：折叠 ${stat.folds} 次（结构化 ${stat.structured} 次）、去重 ${stat.dedupes} 次、原文恢复 ${stat.restores} 次、少送入上下文 ${stat.savedChars} 字符（约 ${stat.tokensSaved} Token，按 3 字符/Token 估算）；原地小切 ${stat.cuts} 次（其中轮中 ${stat.midCuts} 次；少送入 ${stat.cutSavedChars} 字符）；阶段折叠 ${stat.stageFolds} 次（少送入 ${stat.stageFoldSavedChars} 字符）`,
+              '用法：/frugal off|lean|task|strict|adaptive | /frugal budget 300 | /frugal pause|resume | /frugal compact | /frugal reset',
               '开关和阈值在「设置 → 节俭纪律」里调。',
             ]
           : [
@@ -1134,19 +1833,134 @@ export function apply(ctx, rawConfig) {
               mode === 'task' ? 'Task mode: fold threshold >= 20000, dedupe off, answer budget ignored; completion and accuracy first.' : '',
               mode === 'adaptive' ? 'Adaptive mode: deterministically classify simple Q&A, web edits, multi-file refactors, debug, tests, git operations, data analysis, or complex development from task text, tool, arguments, output type, and failure state; use the conservative general policy when unsure, with no extra model call.' : '',
               `Answer budget: ${budget > 0 ? `<= ${budget} chars` : 'none'}`,
-              `This session: ${stat.folds} fold(s) (${stat.structured} structured), ${stat.dedupes} dedupe(s), ${stat.restores} spill restore(s), about ${stat.savedChars} chars kept out of context (~${stat.tokensSaved} tokens estimated at 3 chars/token)`,
-              'Usage: /frugal off|lean|task|strict|adaptive | /frugal budget 300 | /frugal reset',
+              `Folding this session: ${pausedOf(sessionId) ? 'paused (/frugal resume to resume)' : 'active (/frugal pause to pause)'}`,
+              `This session: ${stat.folds} fold(s) (${stat.structured} structured), ${stat.dedupes} dedupe(s), ${stat.restores} spill restore(s), about ${stat.savedChars} chars kept out of context (~${stat.tokensSaved} tokens estimated at 3 chars/token); local cuts: ${stat.cuts} (${stat.midCuts} mid-turn; ${stat.cutSavedChars} chars kept out); stage folds: ${stat.stageFolds} (${stat.stageFoldSavedChars} chars kept out)`,
+              'Usage: /frugal off|lean|task|strict|adaptive | /frugal budget 300 | /frugal pause|resume | /frugal compact | /frugal reset',
               'Toggles and thresholds live in Settings -> Frugal discipline.',
             ]
         return { kind: 'success', text: lines.filter(Boolean).join('\n') }
+      }
+
+      if (verb === 'compact') {
+        const agent = invocation.agent
+        if (!agent?.session) return { kind: 'error', text: zh ? '当前没有可用的会话。' : 'No active session.' }
+        let cuts = 0
+        let folded = 0
+        try {
+          const foldResult = await runAutoStageFold(ctx, agent, {
+            ...config,
+            stageFold: { ...config.stageFold, autoMinTokens: 0, autoCooldownMs: 0, autoMaxPerRun: 2 },
+          }, {
+            allowAnyStatus: true,
+            mode: 'manual',
+            recordStageFold,
+            logger: ctx.logger,
+            policy: config.policy,
+            estimators: estimatorsFor(agent?.session?.id ?? agent?.id),
+          })
+          folded = foldResult.folded || 0
+        } catch { /* ignore */ }
+        try {
+          const cutResult = await runLocalCutMaintenance(ctx, agent, {
+            ...config,
+            localCut: { ...config.localCut, bigGate: 0, keepRoundTokens: 0, chunkMin: 0 },
+          }, {
+            allowAnyStatus: true,
+            mode: 'manual',
+            minTokens: 0,
+            maxPerRun: 50,
+            recordCut: recordLocalCut,
+            logger: ctx.logger,
+            policy: config.policy,
+            estimators: estimatorsFor(agent?.session?.id ?? agent?.id),
+          })
+          cuts = cutResult.cuts || 0
+        } catch { /* ignore */ }
+        return {
+          kind: 'success',
+          text: zh
+            ? `已执行压缩：阶段折叠 ${folded} 次，原地小切 ${cuts} 次。`
+            : `Compaction run: ${folded} stage fold(s), ${cuts} local cut(s).`,
+        }
       }
 
       if (verb === 'reset') {
         if (sessionId) {
           state.modes.delete(sessionId)
           state.budgets.delete(sessionId)
+          state.pauses.delete(sessionId)
+          clearSessionState(sessionId)
         }
-        return { kind: 'success', text: zh ? '已恢复插件配置。' : 'Restored the plugin configuration.' }
+        return { kind: 'success', text: zh ? '已恢复插件配置（含继续折叠）。' : 'Restored the plugin configuration (including folding).' }
+      }
+
+      if (verb === 'pause' || verb === 'freeze') {
+        if (sessionId) {
+          state.pauses.add(sessionId)
+          void saveSessionState(sessionId, { paused: true })
+        }
+        return {
+          kind: 'success',
+          text: zh
+            ? '已暂停本会话的折叠与去重；工具输出保持原样。用 /frugal resume 恢复。'
+            : 'Folding and dedupe are paused for this session; tool output stays intact. Use /frugal resume to resume.',
+        }
+      }
+
+      if (verb === 'resume' || verb === 'unfreeze') {
+        if (sessionId) {
+          state.pauses.delete(sessionId)
+          void saveSessionState(sessionId, { paused: false })
+        }
+        return {
+          kind: 'success',
+          text: zh ? '已恢复本会话的折叠与去重。' : 'Folding and dedupe resumed for this session.',
+        }
+      }
+
+      if (verb === 'compact') {
+        const agent = invocation.agent
+        if (!agent?.session) {
+          return { kind: 'error', text: zh ? '当前没有可用的会话，无法执行压缩。' : 'No active session to compact.' }
+        }
+        let folded = 0
+        let cuts = 0
+        try {
+          const foldResult = await runAutoStageFold(ctx, agent, {
+            ...config,
+            stageFold: { ...config.stageFold, autoMinTokens: 0, autoCooldownMs: 0 },
+          }, {
+            allowAnyStatus: true,
+            mode: 'manual',
+            recordStageFold,
+            logger: ctx.logger,
+            policy: config.policy,
+            estimators: estimatorsFor(agent?.session?.id ?? agent?.id),
+          })
+          folded = foldResult.folded || 0
+        } catch { /* ignore */ }
+        try {
+          const cutResult = await runLocalCutMaintenance(ctx, agent, {
+            ...config,
+            localCut: { ...config.localCut, bigGate: 0, keepRoundTokens: 0, chunkMin: 0 },
+          }, {
+            allowAnyStatus: true,
+            mode: 'manual',
+            minTokens: 0,
+            maxPerRun: 50,
+            recordCut: recordLocalCut,
+            logger: ctx.logger,
+            policy: config.policy,
+            estimators: estimatorsFor(agent?.session?.id ?? agent?.id),
+          })
+          cuts = cutResult.cuts || 0
+        } catch { /* ignore */ }
+        return {
+          kind: 'success',
+          text: zh
+            ? `已执行压缩：阶段折叠 ${folded} 次，原地小切 ${cuts} 次。`
+            : `Compaction run: ${folded} stage fold(s), ${cuts} local cut(s).`,
+        }
       }
 
       if (verb === 'budget') {
@@ -1154,7 +1968,10 @@ export function apply(ctx, rawConfig) {
         if (!Number.isFinite(nextBudget) || nextBudget < 0) {
           return { kind: 'error', text: zh ? '用法：/frugal budget 300（0 表示不限制）' : 'Usage: /frugal budget 300 (0 means no limit)' }
         }
-        if (sessionId) state.budgets.set(sessionId, nextBudget)
+        if (sessionId) {
+          state.budgets.set(sessionId, nextBudget)
+          void saveSessionState(sessionId, { budget: nextBudget })
+        }
         return {
           kind: 'success',
           text: nextBudget > 0
@@ -1164,7 +1981,10 @@ export function apply(ctx, rawConfig) {
       }
 
       if (MODES.includes(verb)) {
-        if (sessionId) state.modes.set(sessionId, verb)
+        if (sessionId) {
+          state.modes.set(sessionId, verb)
+          void saveSessionState(sessionId, { mode: verb })
+        }
         return {
           kind: 'success',
           text: zh
@@ -1173,7 +1993,7 @@ export function apply(ctx, rawConfig) {
         }
       }
 
-      return { kind: 'error', text: zh ? '未知参数，用法：/frugal [off|lean|task|strict|adaptive|budget <字数>|reset]' : 'Unknown argument. Usage: /frugal [off|lean|task|strict|adaptive|budget <n>|reset]' }
+      return { kind: 'error', text: zh ? '未知参数，用法：/frugal [off|lean|task|strict|adaptive|budget <字数>|pause|resume|compact|reset]' : 'Unknown argument. Usage: /frugal [off|lean|task|strict|adaptive|budget <n>|pause|resume|compact|reset]' }
     },
   }), 'frugal: /frugal command')
 
@@ -1213,6 +2033,37 @@ export function apply(ctx, rawConfig) {
             persisted: true,
             ...(wantedStat ? { session: { id: wanted, ...wantedStat } } : {}),
           },
+          layers: {
+            l1: {
+              count: wantedStat ? wantedStat.l1Folds : shared.totals.l1Folds,
+              savedChars: wantedStat ? wantedStat.l1SavedChars : shared.totals.l1SavedChars,
+            },
+            l2: {
+              count: wantedStat ? wantedStat.cuts : shared.totals.cuts,
+              savedChars: wantedStat ? wantedStat.cutSavedChars : shared.totals.cutSavedChars,
+            },
+            l3: {
+              count: wantedStat ? wantedStat.stageFolds : shared.totals.stageFolds,
+              savedChars: wantedStat ? wantedStat.stageFoldSavedChars : shared.totals.stageFoldSavedChars,
+            },
+          },
+          ...(wanted ? { live: liveUsage.get(wanted) || null } : {}),
+          ...(wanted ? {
+            usage: usageTotals.get(wanted) || null,
+            estimators: estimatorsFor(wanted).snapshot(),
+            activeWork: activeWorkFor(wanted).snapshot(),
+            subagents: [...subagentStats.values()].filter((item) => !wanted || item.parentSession === wanted || item.sessionId === wanted),
+            braking: evaluateBraking({
+              totalTokens: liveUsage.get(wanted)?.contextTokens || 0,
+              outputTokens: 0,
+              windowTokens: Number(config.policy?.windowTokens) || 0,
+              outputReserveTokens: config.policy?.outputReserveTokens,
+              policy: config.policy,
+              estimators: estimatorsFor(wanted),
+            }),
+            engineMode: detectEngineMode({ engineMode: config.policy?.engineMode, baseUrl: config.policy?.baseUrl }),
+            appendOnlyReason: appendOnlyReason(sessionAgents.get(wanted)?.session),
+          } : {}),
           canEdit: Boolean(configEditor && entry),
         })
         return
@@ -1241,10 +2092,22 @@ export function apply(ctx, rawConfig) {
           dedupe: objectOr(incoming.dedupe, current.dedupe),
           spill: objectOr(incoming.spill, current.spill),
           project: objectOr(incoming.project, current.project),
+          shadow: objectOr(incoming.shadow, current.shadow),
+          ingress: objectOr(incoming.ingress, current.ingress),
+          localCut: {
+            ...objectOr(incoming.localCut, current.localCut),
+            midTurn: objectOr(incoming.localCut?.midTurn, current.localCut.midTurn),
+          },
+          loopGuard: objectOr(incoming.loopGuard, current.loopGuard),
+          stageFold: objectOr(incoming.stageFold, current.stageFold),
+          reasoningGuard: objectOr(incoming.reasoningGuard, current.reasoningGuard),
+          policy: objectOr(incoming.policy, current.policy),
         })
         const desired = plainConfig(next)
         try {
           await configEditor.edit(entry, (current) => ({ ...current, ...desired }))
+          // 宿主未立即重载插件时，也让当前进程内的配置尽快生效。
+          Object.assign(config, next)
           sendJson(res, 200, { ok: true, settings: desired })
         } catch (error) {
           sendJson(res, 500, { ok: false, message: String(error?.message || error) })

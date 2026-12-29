@@ -125,7 +125,7 @@ test('task mode prioritizes completion and accuracy in the prompt', async () => 
 })
 
 test('task mode lifts the fold floor and closes dedupe', async () => {
-  const h = host({ mode: 'task', folding: { enabled: true, maxToolChars: 8000, headLines: 10, tailLines: 5, maxErrorLines: 5, exemptTools: [] }, dedupe: { enabled: true, windowSec: 90 } })
+  const h = host({ mode: 'task', ingress: { enabled: false }, folding: { enabled: true, maxToolChars: 8000, headLines: 10, tailLines: 5, maxErrorLines: 5, exemptTools: [] }, dedupe: { enabled: true, windowSec: 90 } })
   const one = await h.post(exec('t1'), result('x'.repeat(15000)))
   assert.equal(one.content, undefined)
   const same = 'z'.repeat(600)
@@ -150,8 +150,41 @@ test('client links to usage-details plugin and contains no built-in cost dashboa
   assert.ok(source.includes('不是实际 API 账单节省'))
 })
 
+test('client registers the composer telemetry dock and stage-fold settings', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.ok(source.includes('conversation.composer.dock'))
+  assert.ok(source.includes('FrugalDock'))
+  assert.ok(source.includes('/frugal/api?session='))
+  assert.ok(source.includes('启用阶段折叠'))
+  assert.ok(source.includes('frugal_fold'))
+  assert.ok(source.includes("'· 省 ' + fmtTokens(saved)"))
+  assert.ok(!source.includes("'折叠 ' + folds"))
+})
+
+test('client dock is collapsible and remembers its open state', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.ok(source.includes('dsh-frugal-dock-open'))
+  assert.ok(source.includes("'aria-expanded'"))
+  assert.ok(source.includes("'▸'"))
+  assert.ok(source.includes("'▾'"))
+  assert.ok(source.includes("type: 'button'"))
+})
+
+test('bundle mounts the official compaction takeover entry', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.exports['./compaction'], './lib/compaction/shell.js')
+  const patch = await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  assert.ok(patch.includes('frugal-compaction'))
+  assert.ok(patch.includes('dsh-frugal/compaction'))
+  const gate = await readFile(new URL('../lib/compaction/gate.js', import.meta.url), 'utf8')
+  assert.ok(gate.includes('FrugalCompactionEngine'))
+  const engine = await readFile(new URL('../lib/compaction/index.js', import.meta.url), 'utf8')
+  assert.ok(engine.includes('extends BasicCompactionEngine'))
+  assert.ok(engine.includes('compactIfNeeded'))
+})
+
 test('folding keeps head, tail and error lines', async () => {
-  const h = host({ folding: { enabled: true, maxToolChars: 8000, headLines: 5, tailLines: 3, maxErrorLines: 2, exemptTools: [] } })
+  const h = host({ ingress: { enabled: false }, folding: { enabled: true, maxToolChars: 8000, headLines: 5, tailLines: 3, maxErrorLines: 2, exemptTools: [] } })
   const lines = []
   for (let i = 1; i <= 120; i++) lines.push(i === 50 ? 'ERROR: boom happened' : `line ${i} ` + 'x'.repeat(80))
   const big = lines.join('\n')
@@ -173,7 +206,7 @@ test('a single huge line falls back to character clipping', async () => {
 })
 
 test('folding keeps Chinese error lines', async () => {
-  const h = host({ folding: { enabled: true, maxToolChars: 8000, headLines: 3, tailLines: 2, maxErrorLines: 2, exemptTools: [] } })
+  const h = host({ ingress: { enabled: false }, folding: { enabled: true, maxToolChars: 8000, headLines: 3, tailLines: 2, maxErrorLines: 2, exemptTools: [] } })
   const lines = []
   for (let i = 1; i <= 120; i++) lines.push(i === 60 ? '构建失败：找不到模块 foo' : `line ${i} ` + 'x'.repeat(80))
   const decision = await h.post(exec('s3'), result(lines.join('\n')))
@@ -272,6 +305,77 @@ test('spill retention with zero limits removes nothing', async () => {
   assert.equal(result.removed, 0)
   assert.equal((await readdir(dir)).length, 1)
   await rm(dir, { recursive: true, force: true })
+})
+
+test('loop guard blocks nearly-identical results and rejects the next step', async () => {
+  const h = host({ folding: { enabled: false }, dedupe: { enabled: false }, loopGuard: { maxIdenticalResults: 6, maxConsecutiveSameTool: 100 } })
+  const agent = { id: 'loop-a', session: { id: 'loop-a' } }
+  const text = (i) => `status: only session active at 2026-12-27T18:00:0${i}.000Z lines=${100 + i} now=2026-12-27T18:00:0${i}.000Z`
+  for (let i = 1; i <= 5; i += 1) {
+    const decision = await h.post({ name: 'pwsh', callId: `c${i}`, agent }, result(text(i)))
+    assert.notEqual(decision.kind, 'block')
+  }
+  const blocked = await h.post({ name: 'pwsh', callId: 'c6', agent }, result(text(6)))
+  assert.equal(blocked.kind, 'block')
+  assert.match(blocked.feedback[0].text, /循环保护/)
+  assert.match(blocked.feedback[0].text, /几乎相同/)
+  const rejected = await h.preStep({ agent, messages: [{ role: 'tool', source: { kind: 'tool' } }] })
+  assert.equal(rejected.kind, 'reject')
+  const fresh = await h.preStep({ agent, messages: [{ role: 'user', source: { kind: 'user' } }] })
+  assert.equal(fresh.kind, 'enter')
+})
+
+test('loop guard blocks consecutive calls to the same non-exempt tool', async () => {
+  const h = host({ folding: { enabled: false }, dedupe: { enabled: false }, loopGuard: { maxConsecutiveSameTool: 10, maxIdenticalResults: 100 } })
+  const agent = { id: 'loop-b', session: { id: 'loop-b' } }
+  let last
+  for (let i = 1; i <= 10; i += 1) {
+    last = await h.post({ name: 'bcdp_click', callId: `d${i}`, agent }, result(`different output number ${i} with enough characters to avoid short-result handling`))
+  }
+  assert.equal(last.kind, 'block')
+  assert.match(last.feedback[0].text, /同一工具/)
+})
+
+test('loop guard exempts shell tools from same-tool counting but still blocks identical results', async () => {
+  const h = host({ folding: { enabled: false }, dedupe: { enabled: false }, loopGuard: { maxConsecutiveSameTool: 3, maxIdenticalResults: 100 } })
+  const agent = { id: 'loop-shell', session: { id: 'loop-shell' } }
+  for (let i = 1; i <= 8; i += 1) {
+    const decision = await h.post({ name: 'pwsh', callId: `s${i}`, agent }, result(`different command output ${i} with enough characters to be considered a real result`))
+    assert.notEqual(decision.kind, 'block')
+  }
+  const same = host({ folding: { enabled: false }, dedupe: { enabled: false }, loopGuard: { maxConsecutiveSameTool: 100, maxIdenticalResults: 3 } })
+  const agent2 = { id: 'loop-shell-same', session: { id: 'loop-shell-same' } }
+  let last
+  for (let i = 1; i <= 3; i += 1) {
+    last = await same.post({ name: 'pwsh', callId: `t${i}`, agent: agent2 }, result(`status: only session active at 2026-12-27T18:00:0${i}.000Z lines=${100 + i}`))
+  }
+  assert.equal(last.kind, 'block')
+  assert.match(last.feedback[0].text, /几乎相同/)
+})
+
+test('loop guard exempts batch read tools and can be disabled', async () => {
+  const h = host({ folding: { enabled: false }, dedupe: { enabled: false }, loopGuard: { maxConsecutiveSameTool: 3, maxIdenticalResults: 100 } })
+  const agent = { id: 'loop-c', session: { id: 'loop-c' } }
+  for (let i = 1; i <= 5; i += 1) {
+    const decision = await h.post({ name: 'read', callId: `r${i}`, agent }, result(`file ${i} content with enough characters to be considered a real result`))
+    assert.notEqual(decision.kind, 'block')
+  }
+  const off = host({ folding: { enabled: false }, dedupe: { enabled: false }, loopGuard: { enabled: false } })
+  const agent2 = { id: 'loop-d', session: { id: 'loop-d' } }
+  for (let i = 1; i <= 8; i += 1) {
+    const decision = await off.post({ name: 'pwsh', callId: `o${i}`, agent: agent2 }, result('identical output with enough characters to be considered a real result'))
+    assert.notEqual(decision.kind, 'block')
+  }
+})
+
+test('API exposes loop guard defaults', async () => {
+  host({})
+  const got = await get('/frugal/api')
+  assert.equal(got.json.settings.loopGuard.enabled, true)
+  assert.equal(got.json.settings.loopGuard.maxIdenticalResults, 6)
+  assert.equal(got.json.settings.loopGuard.maxConsecutiveSameTool, 30)
+  assert.ok(got.json.settings.loopGuard.exemptTools.includes('pwsh'))
+  assert.ok(got.json.settings.loopGuard.exemptTools.includes('cua_run_code'))
 })
 
 test.after(async () => {

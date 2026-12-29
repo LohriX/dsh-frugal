@@ -2,3 +2,6 @@
     - id: frugal
       name: dsh-frugal
       config: {}
+    - id: frugal-compaction
+      name: dsh-frugal/compaction
+      config: {}

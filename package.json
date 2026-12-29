@@ -1,21 +1,23 @@
 {
   "name": "dsh-frugal",
-  "version": "0.7.0",
+  "version": "0.23.0",
   "private": false,
   "type": "module",
   "scripts": {
-    "test": "node --test test/frugal.test.mjs test/adaptive.test.mjs test/project.test.mjs test/structured.test.mjs test/features.test.mjs"
+    "test": "node --test test/frugal.test.mjs test/adaptive.test.mjs test/project.test.mjs test/structured.test.mjs test/features.test.mjs test/enhancements.test.mjs test/local-cut.test.mjs test/mid-turn.test.mjs test/context-tool.test.mjs test/stage-fold.test.mjs test/reasoning-guard.test.mjs test/ingress.test.mjs test/advanced.test.mjs test/deep.test.mjs test/penro.test.mjs test/extras.test.mjs test/deep2.test.mjs"
   },
-  "description": "节俭纪律：可勾选的成本规则、结构化与安全折叠、adaptive 自适应档位、Project Context Cache、轻量压缩效果统计与「用量明细」联动",
+  "description": "节俭纪律：可勾选的成本规则、结构化与安全折叠、L1 入站归档（短预览 + 落盘指针，read 大输出也归档）、回读感知阈值、循环保护硬上限、会话级暂停、L2 整轮替换为卡片（空闲与轮中）、L3 阶段折叠（自动 + 模型 notice + 跨段合并/删除）、推理前缀保护、官方 compaction 接管（FrugalCompactionEngine，先自动折叠/原地小切再交官方摘要兜底）、frugal_context 回读与官方摘要备份、Web 遥测 dock（实时上下文/缓存命中率）、adaptive 自适应档位、Project Context Cache、轻量压缩效果统计与「用量明细」联动",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./compaction": "./lib/compaction/shell.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
     "client.js",
+    "bin",
     "lib",
     "cordis.patch.yml",
     "locale",

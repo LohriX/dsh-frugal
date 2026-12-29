@@ -57,6 +57,7 @@ function makeHost(config = {}) {
     command: (name) => commands.get(name),
     preStep: (payload) => listeners.get('agent/pre-step')(payload, async () => ({ kind: 'enter' })),
     post: (exec, result) => listeners.get('tools/post-execute')(exec, result, async () => ({ kind: 'accept' })),
+    event: (session, event) => listeners.get('session/event')?.(session, event),
   }
   hosts.push(entry)
   return entry
@@ -148,6 +149,7 @@ test('project_context tool exposes the first-visit, dependents, remember and inv
 test('adaptive mode folds simple Q&A earlier but keeps debug output intact and disables its dedupe', async () => {
   const h = makeHost({
     mode: 'adaptive',
+    ingress: { enabled: false },
     folding: { enabled: true, structured: true, maxToolChars: 12000, headLines: 40, tailLines: 16, maxErrorLines: 30, exemptTools: [] },
     dedupe: { enabled: true, windowSec: 90 },
   })
@@ -172,6 +174,7 @@ test('adaptive mode folds simple Q&A earlier but keeps debug output intact and d
 test('adaptive uses only the newest user request and falls back to the conservative general policy', async () => {
   const h = makeHost({
     mode: 'adaptive',
+    ingress: { enabled: false },
     folding: { enabled: true, structured: true, maxToolChars: 12000, headLines: 40, tailLines: 16, maxErrorLines: 30, exemptTools: [] },
     dedupe: { enabled: true, windowSec: 90 },
   })
@@ -225,6 +228,7 @@ test('adaptive uses only the newest user request and falls back to the conservat
 test('adaptive keeps git diffs conservative and treats failed simple tasks as debug evidence', async () => {
   const h = makeHost({
     mode: 'adaptive',
+    ingress: { enabled: false },
     folding: { enabled: true, structured: true, maxToolChars: 12000, headLines: 40, tailLines: 16, maxErrorLines: 30, exemptTools: [] },
     dedupe: { enabled: true, windowSec: 90 },
   })
@@ -279,7 +283,7 @@ test('adaptive mode can be selected for a session and reports strategy-driven co
 })
 
 test('long JSON uses structured folding through the Host hook and keeps the full original spilled', async () => {
-  const h = makeHost({ folding: { enabled: true, structured: true, maxToolChars: 2500, headLines: 12, tailLines: 6, maxErrorLines: 8, exemptTools: [] } })
+  const h = makeHost({ ingress: { enabled: false }, folding: { enabled: true, structured: true, maxToolChars: 2500, headLines: 12, tailLines: 6, maxErrorLines: 8, exemptTools: [] } })
   const payload = {
     meta: { source: 'unit-test', count: 900 },
     items: Array.from({ length: 900 }, (_, i) => ({ id: i, name: 'item-' + i, status: i % 20 === 0 ? 'error' : 'ok', note: 'z'.repeat(40) })),
@@ -347,7 +351,7 @@ test('long terminal logs fold repeated lines through the Host hook and restore f
 })
 
 test('long failed tool results use safe error folding with summary, stack, repeat reference and spill path', async () => {
-  const h = makeHost({ folding: { enabled: true, structured: true, maxToolChars: 4000, headLines: 24, tailLines: 14, maxErrorLines: 30, exemptTools: [] } })
+  const h = makeHost({ ingress: { enabled: false }, folding: { enabled: true, structured: true, maxToolChars: 4000, headLines: 24, tailLines: 14, maxErrorLines: 30, exemptTools: [] } })
   const lines = Array.from({ length: 600 }, (_, i) => `[INFO] worker loop ${i} ` + 'q'.repeat(100))
   lines[100] = 'ERROR: database connection refused'
   lines[101] = '    at connect (/app/src/db.js:42:5)'
@@ -415,6 +419,19 @@ test('cost statistics are removed: legacy pricing is ignored and only Frugal eff
   assert.equal(after.json.stats.tokensSaved, Math.round(after.json.stats.savedChars / 3))
   assert.equal(after.json.stats.chars, after.json.stats.savedChars)
   assert.equal(JSON.stringify(after.json.stats).includes('cost'), false)
+})
+
+test('frugal API exposes live context tokens and cache hit rate from assistant usage', async () => {
+  const h = makeHost({})
+  h.event({ id: 'live-agent' }, {
+    type: 'assistant/message',
+    data: { usage: { inputTokens: 6000, cacheReadTokens: 24000, cacheWriteTokens: 0, outputTokens: 500 } },
+  })
+  const got = await get('/frugal/api?session=live-agent')
+  assert.equal(got.code, 200)
+  assert.equal(got.json.live.contextTokens, 30000)
+  assert.equal(got.json.live.cacheReadTokens, 24000)
+  assert.equal(got.json.live.cacheHitRate, 0.8)
 })
 
 test('project_context Host tool excludes secrets, recovers corruption and degrades on unwritable cache without blocking reads', async (t) => {
