@@ -10,6 +10,7 @@ process.env.DSH_HOME = home
 
 const { apply, resolveConfig } = await import('../index.js')
 const { writeOfficialSummaryBackup } = await import('../lib/context-read.js')
+const { sha256Hex } = await import('../lib/shadow.js')
 
 function makeSession() {
   const events = [
@@ -133,6 +134,49 @@ test('frugal_context lists and reads whole-turn cut cards', async () => {
   assert.match(readResult.message, /WHOLE-TURN-ORIGINAL/)
   const found = await tool.execute({ action: 'find', query: 'WHOLE-TURN-ORIGINAL' }, exec)
   assert.match(found.message, /seq 3/)
+})
+
+test('frugal_context lists and reads ingress spill originals by callId and path', async () => {
+  const session = {
+    id: 'session-ingress-test',
+    header: { origin: 'user' },
+    surface: { nodes: [] },
+    eventAt: () => undefined,
+    snapshotEvents: () => [],
+    deriveEventMessage: () => undefined,
+  }
+  const { ctx, tools } = makeCtx()
+  apply(ctx, resolveConfig({ localCut: { enabled: false }, stageFold: { enabled: false } }))
+  const tool = tools.get('frugal_context')
+  const exec = { agent: { session } }
+  const dir = join(home, 'thrift-spill')
+  await mkdir(dir, { recursive: true })
+  const spillPath = join(dir, '123-call_ingress_test.txt')
+  const fullText = 'INGRESS-ORIGINAL ' + 'z'.repeat(500)
+  await writeFile(spillPath, fullText, 'utf8')
+  await writeFile(`${spillPath}.meta.json`, JSON.stringify({
+    kind: 'ingress',
+    callId: 'call_ingress_test',
+    sessionId: 'session-ingress-test',
+    tool: 'ops_bash',
+    spillSha256: sha256Hex(fullText),
+    spillLength: fullText.length,
+  }), 'utf8')
+
+  const list = await tool.execute({ action: 'list' }, exec)
+  assert.match(list.message, /ingress:call_ingress_test/)
+
+  const byRef = await tool.execute({ action: 'read', ref: 'ingress:call_ingress_test' }, exec)
+  assert.match(byRef.message, /INGRESS-ORIGINAL/)
+
+  const byPath = await tool.execute({ action: 'read', path: spillPath }, exec)
+  assert.match(byPath.message, /INGRESS-ORIGINAL/)
+
+  const found = await tool.execute({ action: 'find', query: 'INGRESS-ORIGINAL' }, exec)
+  assert.match(found.message, /ingress:call_ingress_test/)
+
+  const missing = await tool.execute({ action: 'read', ref: 'ingress:call_missing' }, exec)
+  assert.match(missing.message, /没有找到/)
 })
 
 test.after(async () => {

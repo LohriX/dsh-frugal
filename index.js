@@ -27,7 +27,7 @@ import { shutdownWorker } from './lib/worker.js'
 import { resolveShadowConfig, pruneShadow } from './lib/shadow.js'
 import { clampInt, toList, dshHome, logDecision, statsBridge } from './lib/util.js'
 import { getSessionState, loadSessionState, saveSessionState, clearSessionState, preloadSessionStates } from './lib/session-state.js'
-import { createContextTool, writeOfficialSummaryBackup } from './lib/context-read.js'
+import { createContextTool, writeOfficialSummaryBackup, ingressSpillPathFromArgs } from './lib/context-read.js'
 import { resolveStageFoldConfig, createStageFoldTool, runAutoStageFold, collectFoldableRanges, buildFoldNoticeText } from './lib/stage-fold.js'
 import { resolveReasoningGuardConfig, reasoningGuardActive, sessionHasProtectedReasoning } from './lib/reasoning-guard.js'
 import { detectStatelessResponsesRoute, detectEngineMode, appendOnlyReason } from './lib/route.js'
@@ -1498,11 +1498,13 @@ export function apply(ctx, rawConfig) {
       if (!result) return decision
       const hookSessionId = exec.agent?.session?.id ?? exec.agent?.id ?? 'global'
       const now = Date.now()
-      const readingSpill = exec.name === 'read' && isSpillPath(spillPathFromToolArgs(exec.arguments))
+      const contextSpillPath = exec.name === 'frugal_context' ? await ingressSpillPathFromArgs(exec.arguments) : ''
+      const readbackSpillPath = contextSpillPath || spillPathFromToolArgs(exec.arguments)
+      const readingSpill = (exec.name === 'read' && isSpillPath(spillPathFromToolArgs(exec.arguments))) || Boolean(contextSpillPath)
       // read 是豁免折叠的工具，但读取 thrift-spill 原文时单独记录“原文恢复次数”。
       if (readingSpill && !result.isError) {
         recordRestore(hookSessionId)
-        recordReadback(spillPathFromToolArgs(exec.arguments), now)
+        recordReadback(readbackSpillPath, now)
       }
       // 会话级暂停：保留原文，不折叠、不去重、不新落盘。
       if (pausedOf(hookSessionId)) return decision
@@ -1519,9 +1521,9 @@ export function apply(ctx, rawConfig) {
         .join('\n\n')
       if (readingSpill) {
         try {
-          const binding = await readPreviewBinding(spillPathFromToolArgs(exec.arguments))
+          const binding = await readPreviewBinding(readbackSpillPath)
           if (binding?.spillSha256 && binding?.spillLength === fullText.length && sha256Hex(fullText) !== binding.spillSha256) {
-            ctx.logger?.warn?.(`frugal: spill preview binding mismatch for ${spillPathFromToolArgs(exec.arguments)}`)
+            ctx.logger?.warn?.(`frugal: spill preview binding mismatch for ${readbackSpillPath}`)
           }
         } catch { /* binding is best-effort */ }
       }

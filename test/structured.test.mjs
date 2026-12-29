@@ -774,6 +774,32 @@ test('source：保留导入、顶层声明签名与相关代码/异常线索（�
   assert.ok(plainResult.text.includes('未发现'))
 })
 
+test('source：预算充足时预览保留头尾真实代码片段，而不只是声明大纲', () => {
+  const src = [
+    "import { readFile } from 'node:fs/promises'",
+    'export function computeTotal(items) {',
+    '  let total = 0',
+    '  for (const item of items) total += item.price * item.qty',
+    '  return total',
+    '}',
+    ...Array.from({ length: 200 }, (_, i) => `const filler_${i} = ${i} // ordinary line ${i}`),
+    'export function tailHelper() {',
+    '  return 42',
+    '}',
+  ].join('\n')
+  const maxChars = 3000
+  const result = foldStructured(src, { type: 'source', maxChars })
+  assertFoldContract(result, src, maxChars)
+  assert.equal(result.strategy, 'source')
+  assert.match(result.text, /## 关键代码片段（头尾原文）/)
+  assert.ok(result.text.includes('L2: export function computeTotal(items) {'))
+  assert.ok(result.text.includes('L4:   for (const item of items) total += item.price * item.qty'))
+  assert.ok(result.text.includes('L207: export function tailHelper() {'))
+  assert.ok(!result.text.includes('ordinary line 100'))
+  assert.match(result.text, /## 导入（1 条）/)
+  assert.match(result.text, /## 声明签名/)
+})
+
 test('terminal-log：保留首尾、错误/警告及邻近上下文，折叠重复日志并保留原始行号与落盘 marker', () => {
   const lines = [
     '2026-01-01 10:00:00 INFO boot service=api',
