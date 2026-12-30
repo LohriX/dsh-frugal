@@ -181,6 +181,25 @@ test('bundle mounts the official compaction takeover entry', async () => {
   const engine = await readFile(new URL('../lib/compaction/index.js', import.meta.url), 'utf8')
   assert.ok(engine.includes('extends BasicCompactionEngine'))
   assert.ok(engine.includes('compactIfNeeded'))
+  // 预压缩必须读取主插件写入的用户设置（frugal-compaction 自身 config 恒为空），
+  // 且不能在每次 pressure 触发时按固定 48K 默认阈值先行小切。
+  assert.ok(engine.includes('getFrugalConfig'))
+  assert.ok(engine.includes('pressureLine'))
+  assert.ok(!engine.includes('totalTokens >= 48000'))
+  const bridge = await readFile(new URL('../lib/policy-state.js', import.meta.url), 'utf8')
+  assert.ok(bridge.includes('setFrugalConfig') && bridge.includes('getFrugalConfig'))
+  const main = await readFile(new URL('../index.js', import.meta.url), 'utf8')
+  assert.ok(main.includes('setFrugalConfig(config)'))
+})
+
+test('braking and pre-compaction resolve the routed context window instead of the 262K fallback', async () => {
+  const { resolveSessionWindowTokens, evaluateBraking } = await import('../lib/economics.js')
+  const agent = { session: { header: {}, requestContext: () => ({ contextWindow: 1000000 }) } }
+  assert.equal(resolveSessionWindowTokens(agent, { windowTokens: 0 }), 1000000)
+  assert.equal(resolveSessionWindowTokens({ session: { header: {}, requestContext: () => { throw new Error('x') } } }, { windowTokens: 0 }), 0)
+  // 1M 窗口下 112K 上下文 + 30K 新输出不应触发物理刹车；旧的 262K 回退会误刹。
+  assert.equal(evaluateBraking({ totalTokens: 112225, outputTokens: 30358, windowTokens: 0 }).brake, true)
+  assert.equal(evaluateBraking({ totalTokens: 112225, outputTokens: 30358, windowTokens: 1000000 }).brake, false)
 })
 
 test('folding keeps head, tail and error lines', async () => {

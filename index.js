@@ -22,7 +22,7 @@ import { foldErrorText } from './lib/error-fold.js'
 import { adaptiveDedupe, adaptiveFolding, classifyTaskType } from './lib/adaptive.js'
 import { resolveLocalCutConfig, runLocalCutMaintenance } from './lib/local-cut.js'
 import { resolveIngressConfig, buildIngressPreview, ingressDecision, classifyToolOperation, writePreviewBinding, readPreviewBinding, sha256Hex } from './lib/ingress.js'
-import { updateQOffload, shouldOffloadMeasuredIngress, createEconomicsState, resolvePolicyConfig, SessionEstimators, evaluateBraking, ActiveWorkTracker } from './lib/economics.js'
+import { updateQOffload, shouldOffloadMeasuredIngress, createEconomicsState, resolvePolicyConfig, SessionEstimators, evaluateBraking, ActiveWorkTracker, resolveSessionWindowTokens } from './lib/economics.js'
 import { shutdownWorker } from './lib/worker.js'
 import { resolveShadowConfig, pruneShadow } from './lib/shadow.js'
 import { clampInt, toList, dshHome, logDecision, statsBridge } from './lib/util.js'
@@ -32,6 +32,7 @@ import { resolveStageFoldConfig, createStageFoldTool, runAutoStageFold, collectF
 import { resolveReasoningGuardConfig, reasoningGuardActive, sessionHasProtectedReasoning } from './lib/reasoning-guard.js'
 import { detectStatelessResponsesRoute, detectEngineMode, appendOnlyReason } from './lib/route.js'
 import { resolveLoopGuardConfig, createLoopGuard } from './lib/loop-guard.js'
+import { setFrugalConfig, setPolicyState } from './lib/policy-state.js'
 
 export const name = 'frugal'
 export const inject = ['systemPrompt', 'commands', 'webServer', 'tools']
@@ -790,6 +791,9 @@ export async function pruneSpills(dir, options = {}, now = Date.now()) {
 
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
+  // 让独立的压缩引擎条目（frugal-compaction，自身 config 为空）也用上主插件这里的用户设置。
+  setFrugalConfig(config)
+  setPolicyState(config.policy)
   statsBridge.recordCut = recordLocalCut
   statsBridge.recordStageFold = recordStageFold
   const state = {
@@ -1584,7 +1588,7 @@ export function apply(ctx, rawConfig) {
         let ingress = ingressDecision(ingressConfig, exec.name, originalLen, { readingSpill, isError: result.isError === true, economics: econ, isRead })
         // L4 物理刹车：原样追加新输出会触线时，提前归档新结果（append-only-pressure）。
         if (!ingress && !readingSpill && config.policy?.brakingEnabled !== false) {
-          const windowTokens = Number(exec?.agent?.session?.header?.contextWindow) || Number(config.policy?.windowTokens) || 0
+          const windowTokens = resolveSessionWindowTokens(exec?.agent, config.policy)
           const braking = evaluateBraking({
             totalTokens: econ.latestTokens || 0,
             outputTokens: Math.ceil(originalLen / 3),
